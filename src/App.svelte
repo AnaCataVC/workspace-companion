@@ -164,9 +164,45 @@
   let currentScanId = 0;
   let reposSeenInScan = new Set<string>();
   let reposFailedInScan: RepoScanFailedEvent[] = [];
+  let pendingScannedRepos = new Map<string, RepositoryWorktrees>();
+  let scanFlushRaf: number | null = null;
+
+  function flushPendingScannedRepos() {
+    if (scanFlushRaf !== null) {
+      cancelAnimationFrame(scanFlushRaf);
+      scanFlushRaf = null;
+    }
+    if (pendingScannedRepos.size === 0) return;
+
+    const batch = new Map(pendingScannedRepos);
+    pendingScannedRepos.clear();
+
+    scannedRepos.update((repos) => {
+      const updated = [...repos];
+      const indexByPath = new Map<string, number>();
+      for (let i = 0; i < updated.length; i++) {
+        indexByPath.set(updated[i].repoPath, i);
+      }
+      for (const [repoPath, repo] of batch) {
+        const idx = indexByPath.get(repoPath);
+        if (idx !== undefined) {
+          updated[idx] = repo;
+        } else {
+          indexByPath.set(repoPath, updated.length);
+          updated.push(repo);
+        }
+      }
+      return updated;
+    });
+  }
 
   async function refreshWorktrees() {
     const scanId = ++currentScanId;
+    if (scanFlushRaf !== null) {
+      cancelAnimationFrame(scanFlushRaf);
+      scanFlushRaf = null;
+    }
+    pendingScannedRepos.clear();
     reposSeenInScan = new Set();
     reposFailedInScan = [];
     isScanning.set(true);
@@ -185,19 +221,15 @@
     if (event.scanId !== currentScanId) return;
     const repo = event.repo;
     reposSeenInScan.add(repo.repoPath);
-    scannedRepos.update((repos) => {
-      const existingIndex = repos.findIndex((r) => r.repoPath === repo.repoPath);
-      if (existingIndex >= 0) {
-        const updated = [...repos];
-        updated[existingIndex] = repo;
-        return updated;
-      }
-      return [...repos, repo];
-    });
+    pendingScannedRepos.set(repo.repoPath, repo);
+    if (scanFlushRaf === null) {
+      scanFlushRaf = requestAnimationFrame(flushPendingScannedRepos);
+    }
   }
 
   function handleRepoScanFailed(event: RepoScanFailedEvent) {
     if (event.scanId !== currentScanId) return;
+    flushPendingScannedRepos();
     // Scanned paths are the canonical repo root, which may differ in form from the discovered path.
     const previous = $scannedRepos.find((r) => normalizePath(r.repoPath) === normalizePath(event.repoPath));
     reposSeenInScan.add(previous?.repoPath ?? event.repoPath);
@@ -206,7 +238,11 @@
 
   function handleScanComplete(event: ScanCompleteEvent) {
     if (event.scanId !== currentScanId) return;
+    flushPendingScannedRepos();
     scannedRepos.update((repos) => repos.filter((r) => reposSeenInScan.has(r.repoPath)));
+    if (activeView === 'branches' || $scannedBranches.length > 0) {
+      scannedBranches.set($scannedRepos.flatMap((r) => r.localBranches ?? []));
+    }
     isScanning.set(false);
     if (reposFailedInScan.length > 0) {
       const details = reposFailedInScan.map((f) => `${f.repoPath}: ${f.error}`).join(' | ');
@@ -399,6 +435,7 @@
               : r
           )
         );
+        syncScannedBranchesIfActive();
       } else {
         await refreshWorktrees();
       }
@@ -424,6 +461,7 @@
           : r
       )
     );
+    syncScannedBranchesIfActive();
   }
 
   function handleWorktreeDiscarded(event: CustomEvent<{ worktree: WorktreeInfo; repoPath: string }>) {
@@ -490,6 +528,7 @@
               : r
           )
         );
+        syncScannedBranchesIfActive();
       } else {
         await refreshWorktrees();
       }
@@ -532,6 +571,7 @@
           )
           .filter((r) => r.worktrees.length > 0)
       );
+      syncScannedBranchesIfActive();
     } catch (err: unknown) {
       notifications.error('Error deleting worktree', toErrorMessage(err));
     } finally {
@@ -571,6 +611,7 @@
             )
             .filter((repo) => repo.worktrees.length > 0)
         );
+        syncScannedBranchesIfActive();
 
         // Auto-prune batch selection store
         const remainingPaths = new Set<string>();
@@ -611,6 +652,7 @@
         )
         .filter((r) => r.worktrees.length > 0)
     );
+    syncScannedBranchesIfActive();
     batchSelection.deselect(worktreePath);
     notifications.success('Worktree removed', `Force unlocked and removed: ${worktreePath}`);
   }
@@ -646,6 +688,12 @@
     isBatchDeleteModalOpen = true;
   }
 
+  function syncScannedBranchesIfActive() {
+    if (activeView === 'branches' || $scannedBranches.length > 0) {
+      scannedBranches.set($scannedRepos.flatMap((r) => r.localBranches ?? []));
+    }
+  }
+
   function handleQuickWorktreeCreated(event: CustomEvent<{ repoPath: string; worktreeInfo?: WorktreeInfo }>) {
     const { repoPath, worktreeInfo } = event.detail;
     if (worktreeInfo) {
@@ -656,6 +704,7 @@
             : r
         )
       );
+      syncScannedBranchesIfActive();
     } else {
       refreshWorktrees();
     }
@@ -708,7 +757,11 @@
     highlightedWorktreePath.set(null);
     activeView = view;
     if (activeView === 'branches') {
-      refreshBranches();
+      if ($scannedRepos.length > 0) {
+        scannedBranches.set($scannedRepos.flatMap((r) => r.localBranches ?? []));
+      } else if (!$isScanning) {
+        refreshBranches();
+      }
     }
   }
 
@@ -892,9 +945,6 @@
     try {
       const result = await runQuickAction('syncDefaultBranch', scope);
       await refreshWorktrees();
-      if (activeView === 'branches') {
-        await refreshBranches();
-      }
       refreshGhAccounts();
 
       if (result && result.success && result.warnings.length === 0 && result.errors.length === 0) {
@@ -936,7 +986,7 @@
     isHeaderSyncing ||
     $isExecutingQuickAction ||
     $openWorktreeActionCount > 0;
-  $: syncPanelState($isPinned, isAnyModalOpen || isActionRunning);
+  $: syncPanelState($isPinned, isAnyModalOpen || isActionRunning || $isScanning || $isScanningBranches);
 
   function syncPanelState(pinned: boolean, busy: boolean) {
     invokeTauri('set_panel_state', { pinned, busy }).catch((err: unknown) => {
@@ -1057,6 +1107,10 @@
   });
 
   onDestroy(() => {
+    if (scanFlushRaf !== null) {
+      cancelAnimationFrame(scanFlushRaf);
+      scanFlushRaf = null;
+    }
     if (unlistenRepo) unlistenRepo();
     if (unlistenRepoFailed) unlistenRepoFailed();
     if (unlistenDone) unlistenDone();
@@ -1215,9 +1269,6 @@
     on:close={() => isQuickActionsModalOpen.set(false)}
     on:actionCompleted={() => {
       refreshWorktrees();
-      if (activeView === 'branches') {
-        refreshBranches();
-      }
       refreshGhAccounts();
     }}
   />
