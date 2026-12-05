@@ -469,10 +469,14 @@
     scannedRepos.update((repos) =>
       repos.map((r) =>
         r.repoPath === repoPath
-          ? { ...r, worktrees: r.worktrees.map((w) => (w.path === updatedWt.path ? updatedWt : w)) }
+          ? reconcileRepoLocalBranches({
+              ...r,
+              worktrees: r.worktrees.map((w) => (w.path === updatedWt.path ? updatedWt : w))
+            })
           : r
       )
     );
+    syncScannedBranchesIfActive();
   }
 
   // New Worktree Modal handlers
@@ -743,8 +747,21 @@
     branchScanError.set(null);
 
     try {
-      const entries = await invokeTauri<BranchStatusEntry[]>('scan_branches_for_cleanup', { repoPaths: paths });
-      scannedBranches.set(entries || []);
+      const entries = (await invokeTauri<BranchStatusEntry[]>('scan_branches_for_cleanup', { repoPaths: paths })) || [];
+      const scannedPathSet = new Set(paths);
+      const byRepo = new Map<string, BranchStatusEntry[]>();
+      for (const entry of entries) {
+        const list = byRepo.get(entry.repoPath);
+        if (list) list.push(entry);
+        else byRepo.set(entry.repoPath, [entry]);
+      }
+
+      scannedRepos.update((repos) =>
+        repos.map((r) =>
+          scannedPathSet.has(r.repoPath) ? { ...r, localBranches: byRepo.get(r.repoPath) ?? [] } : r
+        )
+      );
+      scannedBranches.set(entries);
     } catch (err: unknown) {
       branchScanError.set(toErrorMessage(err, 'Failed to scan branches'));
     } finally {
@@ -840,6 +857,20 @@
           )
         );
       }
+    } else {
+      scannedRepos.update((repos) =>
+        repos.map((r) =>
+          r.repoPath === repoPath
+            ? reconcileRepoLocalBranches({
+                ...r,
+                localBranches: (r.localBranches ?? []).filter((b) => b.name !== branchName),
+                worktrees: r.worktrees.map((w) =>
+                  w.branch?.replace('refs/heads/', '') === branchName ? { ...w, branch: null } : w
+                )
+              })
+            : r
+        )
+      );
     }
 
     notifications.success('Branch released', `${branchName} was deleted.`);
