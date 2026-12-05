@@ -45,11 +45,13 @@ pub struct BranchCleanerService;
 impl BranchCleanerService {
     /// Lists every local branch, with status, across all given repositories.
     pub fn scan_branches(repo_paths: &[String]) -> Vec<BranchStatusEntry> {
-        repo_paths
-            .par_iter()
-            .filter_map(|repo_path| GitService::list_local_branches_with_status(repo_path).ok())
-            .flatten()
-            .collect()
+        GitService::repo_pool().install(|| {
+            repo_paths
+                .par_iter()
+                .filter_map(|repo_path| GitService::list_local_branches_with_status(repo_path).ok())
+                .flatten()
+                .collect()
+        })
     }
 
     /// Deletes multiple branches safely and efficiently across repositories.
@@ -82,9 +84,11 @@ impl BranchCleanerService {
                 .push(target);
         }
 
-        let repo_results: Vec<(Vec<DeletedBranchRef>, usize, Vec<BranchBatchItemError>)> = grouped
-            .into_par_iter()
-            .map(|(repo_path, repo_targets)| {
+        let repo_results: Vec<(Vec<DeletedBranchRef>, usize, Vec<BranchBatchItemError>)> =
+            GitService::repo_pool().install(|| {
+                grouped
+                    .into_par_iter()
+                    .map(|(repo_path, repo_targets)| {
                 let mut local_deleted = Vec::new();
                 let mut local_skipped = 0;
                 let mut local_errors = Vec::new();
@@ -211,8 +215,9 @@ impl BranchCleanerService {
                 }
 
                 (local_deleted, local_skipped, local_errors)
-            })
-            .collect();
+                    })
+                    .collect()
+            });
 
         let mut deleted_branches = Vec::new();
         let mut skipped_count = 0;

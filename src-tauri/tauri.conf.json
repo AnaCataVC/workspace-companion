@@ -24,7 +24,8 @@
         "transparent": false,
         "alwaysOnTop": false,
         "visible": true,
-        "skipTaskbar": false
+        "skipTaskbar": false,
+        "additionalBrowserArgs": "--renderer-process-limit=1 --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate,BackForwardCache,MediaRouter,OptimizationHints,AudioServiceOutOfProcess"
       }
     ],
     "security": {

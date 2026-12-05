@@ -16,9 +16,11 @@ pub struct PanelState {
 }
 
 impl PanelState {
-    pub fn set(&self, pinned: bool, busy: bool) {
+    /// Updates `pinned` and `busy`, returning the previous `busy` flag so callers can detect
+    /// `busy -> idle` transitions while the window is hidden.
+    pub fn set(&self, pinned: bool, busy: bool) -> bool {
         self.pinned.store(pinned, Ordering::SeqCst);
-        self.busy.store(busy, Ordering::SeqCst);
+        self.busy.swap(busy, Ordering::SeqCst)
     }
 
     pub fn is_pinned(&self) -> bool {
@@ -40,8 +42,61 @@ fn position_near_tray<R: Runtime>(window: &WebviewWindow<R>) {
     }
 }
 
+#[cfg(target_os = "windows")]
+fn suspend_webview_memory<R: Runtime>(window: &WebviewWindow<R>, allow_suspend: bool) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2_19, ICoreWebView2_3, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+    };
+    use webview2_com::TrySuspendCompletedHandler;
+    use windows_core::Interface;
+
+    let _ = window.with_webview(move |webview| unsafe {
+        let controller = webview.controller();
+        let _ = controller.SetIsVisible(false);
+
+        if let Ok(core) = controller.CoreWebView2() {
+            if let Ok(core19) = core.cast::<ICoreWebView2_19>() {
+                let _ = core19
+                    .SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);
+            }
+            if allow_suspend {
+                if let Ok(core3) = core.cast::<ICoreWebView2_3>() {
+                    let handler =
+                        TrySuspendCompletedHandler::create(Box::new(|_hr, _ok| Ok(())));
+                    let _ = core3.TrySuspend(&handler);
+                }
+            }
+        }
+    });
+}
+
+#[cfg(target_os = "windows")]
+fn resume_webview_memory<R: Runtime>(window: &WebviewWindow<R>) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2_19, ICoreWebView2_3, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+    };
+    use windows_core::Interface;
+
+    let _ = window.with_webview(|webview| unsafe {
+        let controller = webview.controller();
+        if let Ok(core) = controller.CoreWebView2() {
+            if let Ok(core3) = core.cast::<ICoreWebView2_3>() {
+                let _ = core3.Resume();
+            }
+            if let Ok(core19) = core.cast::<ICoreWebView2_19>() {
+                let _ = core19
+                    .SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL);
+            }
+        }
+        let _ = controller.SetIsVisible(true);
+    });
+}
+
 pub fn show_main_window<R: Runtime>(app: &AppHandle<R>) {
     if let Some(window) = app.get_webview_window("main") {
+        #[cfg(target_os = "windows")]
+        resume_webview_memory(&window);
+
         let _ = window.unminimize();
         position_near_tray(&window);
         let _ = window.show();
@@ -51,7 +106,31 @@ pub fn show_main_window<R: Runtime>(app: &AppHandle<R>) {
 
 pub fn hide_main_window<R: Runtime>(app: &AppHandle<R>) {
     if let Some(window) = app.get_webview_window("main") {
+        let is_busy = app
+            .try_state::<PanelState>()
+            .map(|s| s.is_busy())
+            .unwrap_or(false);
         let _ = window.hide();
+
+        #[cfg(target_os = "windows")]
+        suspend_webview_memory(&window, !is_busy);
+    }
+}
+
+pub fn suspend_if_hidden<R: Runtime>(app: &AppHandle<R>) {
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    if window.is_visible().unwrap_or(true) {
+        return;
+    }
+    let is_busy = app
+        .try_state::<PanelState>()
+        .map(|s| s.is_busy())
+        .unwrap_or(false);
+    if !is_busy {
+        #[cfg(target_os = "windows")]
+        suspend_webview_memory(&window, true);
     }
 }
 
@@ -60,7 +139,7 @@ pub fn toggle_main_window<R: Runtime>(app: &AppHandle<R>) {
         return;
     };
     if window.is_visible().unwrap_or(false) {
-        let _ = window.hide();
+        hide_main_window(app);
     } else {
         show_main_window(app);
     }
@@ -90,6 +169,20 @@ pub fn create_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
                 app.exit(0);
             }
             "refresh" => {
+                #[cfg(target_os = "windows")]
+                if let Some(window) = app.get_webview_window("main") {
+                    if window.is_visible().unwrap_or(false) {
+                        resume_webview_memory(&window);
+                    } else if let Ok(()) = window.with_webview(|webview| unsafe {
+                        if let Ok(core) = webview.controller().CoreWebView2() {
+                            use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_3;
+                            use windows_core::Interface;
+                            if let Ok(core3) = core.cast::<ICoreWebView2_3>() {
+                                let _ = core3.Resume();
+                            }
+                        }
+                    }) {}
+                }
                 let _ = app.emit("refresh-worktrees", ());
             }
             _ => {}
@@ -123,12 +216,15 @@ mod tests {
         assert!(!state.is_pinned());
         assert!(!state.is_busy());
 
-        state.set(true, false);
+        assert!(!state.set(true, false));
         assert!(state.is_pinned());
         assert!(!state.is_busy());
 
-        state.set(false, true);
+        assert!(!state.set(false, true));
         assert!(!state.is_pinned());
         assert!(state.is_busy());
+
+        assert!(state.set(false, false));
+        assert!(!state.is_busy());
     }
 }

@@ -59,33 +59,35 @@ pub async fn scan_worktrees(app: AppHandle, scan_id: u64) -> Result<(), String> 
     let discovered = WorktreeCleanerService::discover_repositories(&config);
 
     tauri::async_runtime::spawn_blocking(move || {
-        discovered.par_iter().for_each(|repo| {
-            match WorktreeCleanerService::scan_repository(
-                &repo.path,
-                repo.associated_account.clone(),
-                repo.watch_folder_path.clone(),
-            ) {
-                Ok(Some(repo_info)) => {
-                    let _ = app.emit(
-                        "repo-scanned",
-                        RepoScannedEvent {
-                            scan_id,
-                            repo: &repo_info,
-                        },
-                    );
+        GitService::repo_pool().install(|| {
+            discovered.par_iter().for_each(|repo| {
+                match WorktreeCleanerService::scan_repository(
+                    &repo.path,
+                    repo.associated_account.clone(),
+                    repo.watch_folder_path.clone(),
+                ) {
+                    Ok(Some(repo_info)) => {
+                        let _ = app.emit(
+                            "repo-scanned",
+                            RepoScannedEvent {
+                                scan_id,
+                                repo: &repo_info,
+                            },
+                        );
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        let _ = app.emit(
+                            "repo-scan-failed",
+                            RepoScanFailedEvent {
+                                scan_id,
+                                repo_path: repo.path.to_string_lossy().to_string(),
+                                error,
+                            },
+                        );
+                    }
                 }
-                Ok(None) => {}
-                Err(error) => {
-                    let _ = app.emit(
-                        "repo-scan-failed",
-                        RepoScanFailedEvent {
-                            scan_id,
-                            repo_path: repo.path.to_string_lossy().to_string(),
-                            error,
-                        },
-                    );
-                }
-            }
+            });
         });
 
         let _ = app.emit("scan-complete", ScanCompleteEvent { scan_id });

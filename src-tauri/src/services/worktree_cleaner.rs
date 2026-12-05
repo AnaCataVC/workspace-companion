@@ -128,10 +128,12 @@ impl WorktreeCleanerService {
         let enabled_watches: Vec<&WatchFolder> =
             config.watch_folders.iter().filter(|w| w.enabled).collect();
 
-        let per_watch_results: Vec<Vec<DiscoveredRepo>> = enabled_watches
-            .par_iter()
-            .map(|watch| Self::discover_repos_in_watch_folder(watch))
-            .collect();
+        let per_watch_results: Vec<Vec<DiscoveredRepo>> = GitService::repo_pool().install(|| {
+            enabled_watches
+                .par_iter()
+                .map(|watch| Self::discover_repos_in_watch_folder(watch))
+                .collect()
+        });
 
         for repo in per_watch_results.into_iter().flatten() {
             let canonical = repo.path.canonicalize().unwrap_or_else(|_| repo.path.clone());
@@ -247,25 +249,27 @@ impl WorktreeCleanerService {
         let mut worktrees = GitService::parse_worktree_porcelain(&raw_worktrees);
         Self::mark_main_worktree(&mut worktrees);
 
-        // The default branch, `branch -vv`, and `branch --merged` are identical no matter which
-        // worktree in this repo is being checked, so this is computed once per repo instead of
-        // once per worktree (see `RepoOrphanContext`).
+        // Computed once per repo via a single `git for-each-ref` pass (including commit metadata
+        // for all local branch tips).
         let orphan_context = GitService::build_repo_orphan_context(path);
 
-        // Batch query commit info for all worktrees in this repo at once from repo root
-        let head_shas: Vec<&str> = worktrees
+        // Only query git for detached-HEAD commits not already covered by `orphan_context`.
+        let missing_shas: Vec<&str> = worktrees
             .iter()
             .map(|wt| wt.head.as_str())
-            .filter(|h| !h.is_empty())
+            .filter(|h| !h.is_empty() && !orphan_context.commit_by_sha.contains_key(*h))
             .collect();
-        let commit_info_map = GitService::get_batch_commit_info(path, &head_shas);
+        let detached_commit_map = if missing_shas.is_empty() {
+            None
+        } else {
+            Some(GitService::get_batch_commit_info(path, &missing_shas))
+        };
 
-        // Enrich each worktree with dirty status, orphan status, and commit info. With the
-        // repo-wide git calls hoisted out above, the remaining per-worktree work is cheap enough
-        // to parallelize across worktrees.
-        worktrees
-            .par_iter_mut()
-            .for_each(|wt| Self::enrich_worktree_info_with_batch(wt, &orphan_context, Some(&commit_info_map)));
+        // Sequential per-repo enrichment prevents `.git/index` lock contention and avoids nested
+        // Rayon thread bursts while inter-repo parallelism runs on `GitService::repo_pool()`.
+        worktrees.iter_mut().for_each(|wt| {
+            Self::enrich_worktree_info_with_batch(wt, &orphan_context, detached_commit_map.as_ref())
+        });
 
         let local_branches =
             GitService::list_local_branches_with_context(path, &orphan_context, &worktrees)
@@ -296,9 +300,11 @@ impl WorktreeCleanerService {
     ) {
         let wt_path = Path::new(&worktree.path);
 
-        // Commit info: check batch map first, fallback to individual git log if missing
-        let commit_info = batch_commit_map
-            .and_then(|map| map.get(&worktree.head))
+        // Commit info: check precomputed branch-tip map first, then detached-SHA map, fallback to git log
+        let commit_info = orphan_context
+            .commit_by_sha
+            .get(&worktree.head)
+            .or_else(|| batch_commit_map.and_then(|map| map.get(&worktree.head)))
             .cloned()
             .unwrap_or_else(|| GitService::get_last_commit_info(wt_path));
 
@@ -620,40 +626,43 @@ impl WorktreeCleanerService {
                 .push(target);
         }
 
-        // 2. Parallelize inter-repo with Rayon; sequential intra-repo
-        let repo_results: Vec<(Vec<String>, usize, Vec<BatchItemError>)> = grouped
-            .into_par_iter()
-            .map(|(repo_path, repo_targets)| {
-                let mut local_deleted_paths = Vec::new();
-                let mut local_skipped = 0;
-                let mut local_errors = Vec::new();
+        // 2. Parallelize inter-repo on bounded pool; sequential intra-repo
+        let repo_results: Vec<(Vec<String>, usize, Vec<BatchItemError>)> =
+            GitService::repo_pool().install(|| {
+                grouped
+                    .into_par_iter()
+                    .map(|(repo_path, repo_targets)| {
+                        let mut local_deleted_paths = Vec::new();
+                        let mut local_skipped = 0;
+                        let mut local_errors = Vec::new();
 
-                for item in repo_targets {
-                    match Self::remove_single_target(
-                        Path::new(&repo_path),
-                        &item.worktree_path,
-                        item.force,
-                    ) {
-                        Ok(_) => local_deleted_paths.push(item.worktree_path),
-                        Err((error, kind)) => {
-                            if kind == BatchItemErrorKind::Skipped {
-                                local_skipped += 1;
+                        for item in repo_targets {
+                            match Self::remove_single_target(
+                                Path::new(&repo_path),
+                                &item.worktree_path,
+                                item.force,
+                            ) {
+                                Ok(_) => local_deleted_paths.push(item.worktree_path),
+                                Err((error, kind)) => {
+                                    if kind == BatchItemErrorKind::Skipped {
+                                        local_skipped += 1;
+                                    }
+                                    local_errors.push(BatchItemError {
+                                        worktree_path: item.worktree_path,
+                                        error,
+                                        kind,
+                                    });
+                                }
                             }
-                            local_errors.push(BatchItemError {
-                                worktree_path: item.worktree_path,
-                                error,
-                                kind,
-                            });
                         }
-                    }
-                }
 
-                // 3. Deferred single prune per affected repository
-                let _ = GitService::run_git(Path::new(&repo_path), &["worktree", "prune"]);
+                        // 3. Deferred single prune per affected repository
+                        let _ = GitService::run_git(Path::new(&repo_path), &["worktree", "prune"]);
 
-                (local_deleted_paths, local_skipped, local_errors)
-            })
-            .collect();
+                        (local_deleted_paths, local_skipped, local_errors)
+                    })
+                    .collect()
+            });
 
         // 4. Consolidate results
         let mut deleted_paths = Vec::new();

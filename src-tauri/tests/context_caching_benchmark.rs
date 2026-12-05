@@ -1,5 +1,5 @@
 use std::time::Instant;
-use workspace_companion::services::git::{GitService, RepoOrphanContext};
+use workspace_companion::services::git::GitService;
 
 mod common;
 use common::{create_test_repo, run_git};
@@ -14,8 +14,21 @@ fn naive_per_worktree_check(
     let mut subprocess_count = 0;
 
     for branch in branches {
-        // Subprocess 1: get default branch
-        let default_branch = GitService::get_default_branch(repo_path).unwrap_or_else(|| "main".to_string());
+        // Subprocess 1: get default branch via git symbolic-ref / branch --list
+        let default_branch = GitService::run_git(repo_path, &["symbolic-ref", "refs/remotes/origin/HEAD"])
+            .ok()
+            .map(|s| s.trim().replace("refs/remotes/origin/", ""))
+            .unwrap_or_else(|| {
+                let list = GitService::run_git(repo_path, &["branch", "--list", "main", "master"])
+                    .unwrap_or_default();
+                if list.lines().any(|l| l.trim().trim_start_matches(['*', '+']).trim() == "main") {
+                    "main".to_string()
+                } else if list.lines().any(|l| l.trim().trim_start_matches(['*', '+']).trim() == "master") {
+                    "master".to_string()
+                } else {
+                    "main".to_string()
+                }
+            });
         subprocess_count += 1;
 
         // Subprocess 2: git branch -vv
@@ -23,32 +36,37 @@ fn naive_per_worktree_check(
         subprocess_count += 1;
 
         // Subprocess 3: git branch --merged
-        let merged_branches_output = GitService::run_git(repo_path, &["branch", "--merged", &default_branch]).unwrap_or_default();
+        let merged_branches_output =
+            GitService::run_git(repo_path, &["branch", "--merged", &default_branch]).unwrap_or_default();
         subprocess_count += 1;
 
-        let ctx = RepoOrphanContext {
-            default_branch,
-            branch_vv_output,
-            merged_branches_output,
-        };
+        let is_remote_gone = branch_vv_output.lines().any(|line| {
+            let trimmed = line.trim().trim_start_matches(['*', '+']).trim();
+            let token = trimmed.split_whitespace().next().unwrap_or("");
+            token == *branch && line.contains(": gone]")
+        });
 
-        // In-memory evaluation
-        let flags = GitService::branch_status_flags(branch, &ctx);
-        results.push(flags);
+        let is_merged = *branch != default_branch
+            && *branch != "master"
+            && merged_branches_output.lines().any(|line| {
+                line.trim().trim_start_matches(['*', '+']).trim() == *branch
+            });
+
+        results.push((is_merged, is_remote_gone));
     }
 
     (results, subprocess_count)
 }
 
-/// The optimized approach implemented in ADR 0005: Repo-wide context is computed
-/// exactly once per repository, and all worktrees evaluate their status in-memory.
+/// The optimized approach: default branch is resolved via direct `.git/` inspection (0 subprocesses)
+/// and all branch/orphan/commit metadata is fetched in a single `git for-each-ref` subprocess.
 fn cached_repo_context_check(
     repo_path: &std::path::Path,
     branches: &[&str],
 ) -> (Vec<(bool, bool)>, usize) {
-    // Exactly 3-4 subprocesses for the entire repository, regardless of N worktrees
+    // 1 subprocess (`git for-each-ref`) for the entire repository, regardless of N worktrees
     let ctx = GitService::build_repo_orphan_context(repo_path);
-    let subprocess_count = 3; // get_default_branch + branch -vv + branch --merged
+    let subprocess_count = 1;
 
     let mut results = Vec::new();
     for branch in branches {

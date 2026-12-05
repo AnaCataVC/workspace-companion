@@ -13,7 +13,7 @@ use commands::worktrees::{
     open_in_terminal, open_path, prune_worktrees, remove_worktree, remove_worktrees_batch,
     save_app_config, scan_worktrees, suggest_worktree_path,
 };
-use tauri::WindowEvent;
+use tauri::{Manager, WindowEvent};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
 /// Global shortcut that toggles the panel from anywhere, like the tray icon click.
@@ -54,7 +54,7 @@ pub fn run() {
             // The panel lives in the tray: the window's X hides it, only the tray menu quits.
             WindowEvent::CloseRequested { api, .. } => {
                 api.prevent_close();
-                let _ = window.hide();
+                tray::hide_main_window(window.app_handle());
             }
             _ => {}
         })

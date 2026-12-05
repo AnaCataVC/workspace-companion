@@ -1,7 +1,8 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -128,21 +129,47 @@ pub struct CreateWorktreeResult {
     pub worktree_info: WorktreeEntry,
 }
 
-/// Repo-wide git state needed to evaluate whether a branch is orphaned. `check_orphan_status`
-/// used to recompute all of this (the default branch, `branch -vv`, `branch --merged`) from
-/// scratch for every worktree, even though the answer is identical for every worktree in the
-/// same repo. Computing it once per repo via `build_repo_orphan_context` and passing it in here
-/// cuts a repo with N worktrees from ~5N git subprocesses down to ~5.
+/// Snapshot of a single local branch captured in one `git for-each-ref` invocation.
+#[derive(Debug, Clone)]
+pub struct LocalBranchSnapshot {
+    pub name: String,
+    pub full_sha: String,
+    pub short_sha: String,
+    pub is_remote_gone: bool,
+    pub is_merged: bool,
+    pub author: String,
+    pub relative_date: String,
+    pub subject: String,
+}
+
+/// Repo-wide git state needed to evaluate branch/orphan metadata and commit info in a single pass.
 #[derive(Debug, Clone)]
 pub struct RepoOrphanContext {
     pub default_branch: String,
-    pub branch_vv_output: String,
-    pub merged_branches_output: String,
+    pub branches: Vec<LocalBranchSnapshot>,
+    branch_index: HashMap<String, usize>,
+    pub commit_by_sha: HashMap<String, (Option<String>, Option<String>, Option<String>)>,
+    pub branch_query_error: Option<String>,
 }
 
 pub struct GitService;
 
 impl GitService {
+    /// Shared bounded Rayon worker pool for inter-repository Git operations so scans and batch
+    /// actions do not unleash dozens of simultaneous `git.exe` spawns on high-core machines.
+    pub fn repo_pool() -> &'static rayon::ThreadPool {
+        static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+        POOL.get_or_init(|| {
+            let threads = std::thread::available_parallelism()
+                .map(|n| n.get().clamp(2, 6))
+                .unwrap_or(4);
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .thread_name(|idx| format!("wc-git-{}", idx))
+                .build()
+                .expect("Failed to initialize bounded Git worker pool")
+        })
+    }
     /// Builds a Command configured to run silently without spawning a terminal window on Windows.
     pub fn build_command<P: AsRef<Path>>(working_dir: P, args: &[&str]) -> Command {
         let mut cmd = Command::new("git");
@@ -331,7 +358,10 @@ impl GitService {
             return (false, 0);
         }
 
-        match Self::run_git(worktree_path, &["status", "--porcelain=v1"]) {
+        match Self::run_git(
+            worktree_path,
+            &["status", "--porcelain=v1", "--no-ahead-behind"],
+        ) {
             Ok(output) => {
                 let lines: Vec<&str> = output.lines().filter(|l| !l.trim().is_empty()).collect();
                 (!lines.is_empty(), lines.len())
@@ -411,78 +441,260 @@ impl GitService {
         results
     }
 
-    /// Computes the repo-wide state needed for orphan-status checks exactly once per repository.
-    /// See `RepoOrphanContext` for why this must not be recomputed per worktree.
-    pub fn build_repo_orphan_context<P: AsRef<Path>>(repo_root: P) -> RepoOrphanContext {
-        let repo_root_ref = repo_root.as_ref();
-        let branch_vv_output = Self::run_git(repo_root_ref, &["branch", "-vv"]).unwrap_or_default();
-
-        let default_branch = if let Ok(symbolic) =
-            Self::run_git(repo_root_ref, &["symbolic-ref", "refs/remotes/origin/HEAD"])
-        {
-            symbolic.trim().replace("refs/remotes/origin/", "")
-        } else {
-            // Deduce directly from branch_vv_output if possible, avoiding extra subprocesses
-            let mut found_main = false;
-            let mut found_master = false;
-            for line in branch_vv_output.lines() {
-                let trimmed = line.trim().trim_start_matches(['*', '+']).trim();
-                let branch_token = trimmed.split_whitespace().next().unwrap_or("");
-                if branch_token == "main" {
-                    found_main = true;
-                } else if branch_token == "master" {
-                    found_master = true;
+    /// Resolves the shared `.git` directory for a repository root, linked worktree, or bare repo
+    /// directly via filesystem inspection without spawning a subprocess. Returns `None` if not
+    /// found or if the repository uses the experimental `reftable` ref backend.
+    pub fn resolve_common_git_dir(path: &Path) -> Option<PathBuf> {
+        let dot_git = path.join(".git");
+        let common_dir = if dot_git.is_dir() {
+            dot_git
+        } else if dot_git.is_file() {
+            let content = std::fs::read_to_string(&dot_git).ok()?;
+            let gitdir_raw = content
+                .lines()
+                .find_map(|l| l.trim().strip_prefix("gitdir:"))?
+                .trim();
+            let gitdir = {
+                let candidate = Path::new(gitdir_raw);
+                if candidate.is_absolute() {
+                    candidate.to_path_buf()
+                } else {
+                    path.join(candidate)
                 }
-            }
-            if found_main {
-                "main".to_string()
-            } else if found_master {
-                "master".to_string()
+            };
+            if let Ok(rel_common) = std::fs::read_to_string(gitdir.join("commondir")) {
+                let trimmed = rel_common.trim();
+                if !trimmed.is_empty() {
+                    gitdir.join(trimmed)
+                } else {
+                    gitdir
+                }
             } else {
-                Self::get_default_branch(repo_root_ref).unwrap_or_else(|| "main".to_string())
+                gitdir
             }
+        } else if path.join("HEAD").is_file() && path.join("refs").is_dir() {
+            path.to_path_buf()
+        } else {
+            return None;
         };
 
-        let merged_branches_output =
-            Self::run_git(repo_root_ref, &["branch", "--merged", &default_branch]).unwrap_or_default();
+        if common_dir.join("reftable").is_dir() {
+            return None;
+        }
+        Some(common_dir)
+    }
+
+    fn read_symref_from_git_dir(common_dir: &Path, ref_path: &str) -> Option<String> {
+        let content = std::fs::read_to_string(common_dir.join(ref_path)).ok()?;
+        let first_line = content.lines().next()?.trim();
+        first_line
+            .strip_prefix("ref:")
+            .map(|target| target.trim().to_string())
+    }
+
+    fn ref_exists_in_git_dir(
+        common_dir: &Path,
+        ref_path: &str,
+        packed_refs: Option<&str>,
+    ) -> bool {
+        if common_dir.join(ref_path).is_file() {
+            return true;
+        }
+        if let Some(packed) = packed_refs {
+            return packed.lines().any(|line| {
+                let trimmed = line.trim();
+                !trimmed.is_empty()
+                    && !trimmed.starts_with('#')
+                    && !trimmed.starts_with('^')
+                    && trimmed.split_whitespace().nth(1) == Some(ref_path)
+            });
+        }
+        false
+    }
+
+    /// Parses unified `git for-each-ref` output containing `\x1f`-delimited fields including
+    /// `%(ahead-behind:refs/heads/<default>)`.
+    pub fn parse_for_each_ref_with_ahead_behind(
+        raw_output: &str,
+        default_branch: &str,
+    ) -> Vec<LocalBranchSnapshot> {
+        let mut branches = Vec::new();
+        for line in raw_output.lines() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let parts: Vec<&str> = line.splitn(8, '\x1f').collect();
+            if parts.len() < 8 {
+                continue;
+            }
+            let name = parts[0].trim().to_string();
+            if name.is_empty() {
+                continue;
+            }
+            let full_sha = parts[1].trim().to_string();
+            let short_sha = parts[2].trim().to_string();
+            let upstream_track = parts[3].trim();
+            let ahead_behind = parts[4].trim();
+            let author = parts[5].trim().to_string();
+            let relative_date = parts[6].trim().to_string();
+            let subject = parts[7].trim().to_string();
+
+            let is_remote_gone = upstream_track == "[gone]" || upstream_track.contains(": gone]");
+            let ahead_zero = ahead_behind.split_whitespace().next() == Some("0");
+            let is_merged = name != default_branch && name != "master" && ahead_zero;
+
+            branches.push(LocalBranchSnapshot {
+                name,
+                full_sha,
+                short_sha,
+                is_remote_gone,
+                is_merged,
+                author,
+                relative_date,
+                subject,
+            });
+        }
+        branches
+    }
+
+    fn build_context_from_snapshots(
+        default_branch: String,
+        branches: Vec<LocalBranchSnapshot>,
+        branch_query_error: Option<String>,
+    ) -> RepoOrphanContext {
+        let mut branch_index = HashMap::with_capacity(branches.len());
+        let mut commit_by_sha = HashMap::with_capacity(branches.len());
+
+        for (idx, b) in branches.iter().enumerate() {
+            branch_index.insert(b.name.clone(), idx);
+            if !b.full_sha.is_empty() {
+                commit_by_sha.insert(
+                    b.full_sha.clone(),
+                    (
+                        Some(b.subject.clone()),
+                        Some(b.author.clone()),
+                        Some(b.relative_date.clone()),
+                    ),
+                );
+            }
+        }
 
         RepoOrphanContext {
             default_branch,
-            branch_vv_output,
-            merged_branches_output,
+            branches,
+            branch_index,
+            commit_by_sha,
+            branch_query_error,
         }
     }
 
+    /// Computes repo-wide branch, orphan, and commit metadata in a single `git for-each-ref`
+    /// invocation (plus pure-Rust `.git/` inspection for the default branch), falling back
+    /// gracefully if an older Git version lacks `%(ahead-behind:...)`.
+    pub fn build_repo_orphan_context<P: AsRef<Path>>(repo_root: P) -> RepoOrphanContext {
+        let repo_root_ref = repo_root.as_ref();
+        let common_dir = Self::resolve_common_git_dir(repo_root_ref);
+        let packed_refs = common_dir
+            .as_ref()
+            .and_then(|dir| std::fs::read_to_string(dir.join("packed-refs")).ok());
+
+        let default_branch = if let Some(ref dir) = common_dir {
+            Self::get_default_branch_from_git_dir(dir, packed_refs.as_deref())
+                .unwrap_or_else(|| "main".to_string())
+        } else {
+            Self::get_default_branch(repo_root_ref).unwrap_or_else(|| "main".to_string())
+        };
+
+        let has_local_default = match common_dir {
+            Some(ref dir) => Self::ref_exists_in_git_dir(
+                dir,
+                &format!("refs/heads/{}", default_branch),
+                packed_refs.as_deref(),
+            ),
+            None => true,
+        };
+
+        if has_local_default {
+            let format_arg = format!(
+                "--format=%(refname:lstrip=2)%1f%(objectname)%1f%(objectname:short)%1f%(upstream:track)%1f%(ahead-behind:refs/heads/{})%1f%(authorname)%1f%(committerdate:relative)%1f%(subject)",
+                default_branch
+            );
+            if let Ok(raw) = Self::run_git(repo_root_ref, &["for-each-ref", &format_arg, "refs/heads"]) {
+                let snapshots = Self::parse_for_each_ref_with_ahead_behind(&raw, &default_branch);
+                return Self::build_context_from_snapshots(default_branch, snapshots, None);
+            }
+        }
+
+        // Fallback when local default branch ref does not exist yet or Git < 2.41 lacks %(ahead-behind:)
+        let fallback_fmt = "--format=%(refname:lstrip=2)%1f%(objectname)%1f%(objectname:short)%1f%(upstream:track)%1f%(authorname)%1f%(committerdate:relative)%1f%(subject)";
+        let (raw_fallback, query_error) =
+            match Self::run_git(repo_root_ref, &["for-each-ref", fallback_fmt, "refs/heads"]) {
+                Ok(out) => (out, None),
+                Err(err) => (String::new(), Some(err)),
+            };
+
+        let merged_set: HashSet<String> = if has_local_default && !raw_fallback.is_empty() {
+            Self::run_git(repo_root_ref, &["branch", "--merged", &default_branch])
+                .unwrap_or_default()
+                .lines()
+                .map(|l| l.trim().trim_start_matches(['*', '+']).trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        } else {
+            HashSet::new()
+        };
+
+        let mut snapshots = Vec::new();
+        for line in raw_fallback.lines() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let parts: Vec<&str> = line.splitn(7, '\x1f').collect();
+            if parts.len() < 7 {
+                continue;
+            }
+            let name = parts[0].trim().to_string();
+            if name.is_empty() {
+                continue;
+            }
+            let full_sha = parts[1].trim().to_string();
+            let short_sha = parts[2].trim().to_string();
+            let upstream_track = parts[3].trim();
+            let author = parts[4].trim().to_string();
+            let relative_date = parts[5].trim().to_string();
+            let subject = parts[6].trim().to_string();
+
+            let is_remote_gone = upstream_track == "[gone]" || upstream_track.contains(": gone]");
+            let is_merged =
+                name != default_branch && name != "master" && merged_set.contains(&name);
+
+            snapshots.push(LocalBranchSnapshot {
+                name,
+                full_sha,
+                short_sha,
+                is_remote_gone,
+                is_merged,
+                author,
+                relative_date,
+                subject,
+            });
+        }
+
+        Self::build_context_from_snapshots(default_branch, snapshots, query_error)
+    }
+
     /// Splits the orphan check into its two independent components (merged into the default
-    /// branch vs. upstream deleted). `check_orphan_status` collapses both into one "orphaned"
-    /// bucket for the worktree cleaner; the branch cleaner needs them separately so it can offer
-    /// "Merged" and "Remote gone" as distinct filters.
+    /// branch vs. upstream deleted) via O(1) lookup on `RepoOrphanContext`.
     pub fn branch_status_flags(
         short_branch: &str,
         context: &RepoOrphanContext,
     ) -> (bool, bool) {
-        let mut is_remote_gone = false;
-        for line in context.branch_vv_output.lines() {
-            let trimmed = line.trim().trim_start_matches(['*', '+']).trim();
-            let branch_token = trimmed.split_whitespace().next().unwrap_or("");
-            if branch_token == short_branch && line.contains(": gone]") {
-                is_remote_gone = true;
-                break;
-            }
+        if let Some(&idx) = context.branch_index.get(short_branch) {
+            let b = &context.branches[idx];
+            (b.is_merged, b.is_remote_gone)
+        } else {
+            (false, false)
         }
-
-        let mut is_merged = false;
-        if short_branch != context.default_branch && short_branch != "master" {
-            for line in context.merged_branches_output.lines() {
-                let cleaned = line.trim().trim_start_matches(['*', '+']).trim();
-                if cleaned == short_branch {
-                    is_merged = true;
-                    break;
-                }
-            }
-        }
-
-        (is_merged, is_remote_gone)
     }
 
     /// Checks if a branch is merged into the default branch or marked as `[gone]` in upstream,
@@ -506,34 +718,31 @@ impl GitService {
     }
 
     /// Lists every local branch in a repository — regardless of whether it has a worktree — with
-    /// merged/gone/current/default/checked-out status, for the branch cleaner. Reuses the same
-    /// `RepoOrphanContext` and status-classification logic as `check_orphan_status` instead of
-    /// recomputing it, and cross-references `worktree list --porcelain` (same as
-    /// `list_branches_for_worktree`) so a branch checked out anywhere — including the main
-    /// worktree — is flagged rather than left deletable.
+    /// merged/gone/current/default/checked-out status, for the branch cleaner.
     pub fn list_local_branches_with_status<P: AsRef<Path>>(
         repo_path: P,
     ) -> Result<Vec<BranchStatusEntry>, String> {
         let repo_root = repo_path.as_ref();
-        let context = Self::build_repo_orphan_context(repo_root);
         let raw_wt = Self::run_git(repo_root, &["worktree", "list", "--porcelain"])?;
         let worktrees = Self::parse_worktree_porcelain(&raw_wt);
+        let context = Self::build_repo_orphan_context(repo_root);
         Self::list_local_branches_with_context(repo_root, &context, &worktrees)
     }
 
-    /// Lists every local branch in a repository reusing an already-computed `RepoOrphanContext`
-    /// and parsed `worktrees` slice so `scan_repository` can populate repository-level branch
-    /// metadata at the cost of a single `git branch --list` call.
+    /// Builds repository-level branch metadata purely in memory from an already-computed
+    /// `RepoOrphanContext` and parsed `worktrees` slice (zero additional Git subprocesses).
     pub fn list_local_branches_with_context<P: AsRef<Path>>(
         repo_path: P,
         context: &RepoOrphanContext,
         worktrees: &[WorktreeEntry],
     ) -> Result<Vec<BranchStatusEntry>, String> {
+        if let Some(ref err) = context.branch_query_error {
+            return Err(err.clone());
+        }
         let repo_root = repo_path.as_ref();
         let repo_path_str = repo_root.to_string_lossy().to_string();
 
-        let mut branch_to_worktree: std::collections::HashMap<String, String> =
-            std::collections::HashMap::new();
+        let mut branch_to_worktree: HashMap<String, String> = HashMap::new();
         for wt in worktrees {
             if let Some(b) = &wt.branch {
                 branch_to_worktree.insert(b.replace("refs/heads/", ""), wt.path.clone());
@@ -543,34 +752,34 @@ impl GitService {
         let current_branch = worktrees
             .first()
             .and_then(|wt| wt.branch.as_ref().map(|b| b.replace("refs/heads/", "")))
-            .or_else(|| Self::run_git(repo_root, &["rev-parse", "--abbrev-ref", "HEAD"]).ok());
+            .or_else(|| {
+                if worktrees.is_empty() {
+                    Self::resolve_common_git_dir(repo_root)
+                        .and_then(|dir| Self::read_symref_from_git_dir(&dir, "HEAD"))
+                        .map(|r| r.replace("refs/heads/", ""))
+                } else {
+                    None
+                }
+            });
 
-        let local_raw = Self::run_git(
-            repo_root,
-            &["branch", "--list", "--format=%(refname:lstrip=2)|||%(objectname:short)|||%(subject)"],
-        )?;
-
-        let mut entries = Vec::new();
-        for line in local_raw.lines().filter(|l| !l.trim().is_empty()) {
-            let parts: Vec<&str> = line.split("|||").collect();
-            let name = parts.first().unwrap_or(&"").to_string();
-            let sha = parts.get(1).map(|s| s.to_string());
-            let msg = parts.get(2).map(|s| s.to_string());
-
-            let (is_merged, is_remote_gone) = Self::branch_status_flags(&name, context);
-            let checked_out_worktree_path = branch_to_worktree.get(&name).cloned();
-
+        let mut entries = Vec::with_capacity(context.branches.len());
+        for b in &context.branches {
+            let checked_out_worktree_path = branch_to_worktree.get(&b.name).cloned();
             entries.push(BranchStatusEntry {
                 repo_path: repo_path_str.clone(),
-                is_current: current_branch.as_deref() == Some(name.as_str()),
-                is_default: name == context.default_branch || name == "master",
-                is_merged,
-                is_remote_gone,
+                is_current: current_branch.as_deref() == Some(b.name.as_str()),
+                is_default: b.name == context.default_branch || b.name == "master",
+                is_merged: b.is_merged,
+                is_remote_gone: b.is_remote_gone,
                 is_checked_out: checked_out_worktree_path.is_some(),
                 checked_out_worktree_path,
-                last_commit_sha: sha,
-                last_commit_message: msg,
-                name,
+                last_commit_sha: if b.short_sha.is_empty() {
+                    None
+                } else {
+                    Some(b.short_sha.clone())
+                },
+                last_commit_message: Some(b.subject.clone()),
+                name: b.name.clone(),
             });
         }
 
@@ -595,12 +804,42 @@ impl GitService {
         Ok(())
     }
 
-    /// Identifies the default branch (main/master).
+    fn get_default_branch_from_git_dir(
+        common_dir: &Path,
+        packed_refs: Option<&str>,
+    ) -> Option<String> {
+        if let Some(target) = Self::read_symref_from_git_dir(common_dir, "refs/remotes/origin/HEAD")
+        {
+            if let Some(short) = target.strip_prefix("refs/remotes/origin/") {
+                if !short.is_empty() {
+                    return Some(short.to_string());
+                }
+            }
+        }
+        if Self::ref_exists_in_git_dir(common_dir, "refs/heads/main", packed_refs) {
+            return Some("main".to_string());
+        }
+        if Self::ref_exists_in_git_dir(common_dir, "refs/heads/master", packed_refs) {
+            return Some("master".to_string());
+        }
+        None
+    }
+
+    /// Identifies the default branch (main/master), using direct `.git` inspection first to avoid
+    /// spawning Git subprocesses when standard loose/packed refs are available.
     pub fn get_default_branch<P: AsRef<Path>>(repo_root: P) -> Option<String> {
-        if let Ok(symbolic) = Self::run_git(&repo_root, &["symbolic-ref", "refs/remotes/origin/HEAD"]) {
+        let root_ref = repo_root.as_ref();
+        if let Some(common_dir) = Self::resolve_common_git_dir(root_ref) {
+            let packed = std::fs::read_to_string(common_dir.join("packed-refs")).ok();
+            return Self::get_default_branch_from_git_dir(&common_dir, packed.as_deref());
+        }
+
+        if let Ok(symbolic) =
+            Self::run_git(root_ref, &["symbolic-ref", "refs/remotes/origin/HEAD"])
+        {
             return Some(symbolic.trim().replace("refs/remotes/origin/", ""));
         }
-        if let Ok(branches) = Self::run_git(&repo_root, &["branch", "--list", "main", "master"]) {
+        if let Ok(branches) = Self::run_git(root_ref, &["branch", "--list", "main", "master"]) {
             let mut has_main = false;
             let mut has_master = false;
             for line in branches.lines() {
@@ -666,7 +905,7 @@ impl GitService {
                             return Some(p);
                         }
                     }
-                    // 5. Inspect PATH via where.exe code / code.cmd and look in parent folder for Code.exe
+                    // 5. Inspect PATH entries in-process and check parent directory for Code.exe
                     if let Some(p) = Self::find_exe_from_path_bin("code", "Code.exe") {
                         return Some(p);
                     }
@@ -744,31 +983,64 @@ impl GitService {
         None
     }
 
-    /// Helper to find executable from where.exe resolution (handles bin/ scripts pointing to parent .exe)
+    /// Resolves all matching executables in `PATH` purely via filesystem checks without spawning
+    /// `where.exe` or `which` subprocesses.
+    fn find_all_in_path(bin_name: &str) -> Vec<PathBuf> {
+        let mut matches = Vec::new();
+        let Some(path_var) = std::env::var_os("PATH") else {
+            return matches;
+        };
+
+        #[cfg(target_os = "windows")]
+        let candidates: Vec<String> = if bin_name.contains('.') {
+            vec![bin_name.to_string()]
+        } else {
+            vec![
+                format!("{}.exe", bin_name),
+                format!("{}.cmd", bin_name),
+                format!("{}.bat", bin_name),
+                bin_name.to_string(),
+            ]
+        };
+
+        #[cfg(not(target_os = "windows"))]
+        let candidates: Vec<String> = vec![bin_name.to_string()];
+
+        for dir in std::env::split_paths(&path_var) {
+            for candidate in &candidates {
+                let full = dir.join(candidate);
+                if full.is_file() {
+                    matches.push(full);
+                }
+            }
+        }
+        matches
+    }
+
+    /// Helper to find GUI executable from PATH bin entries (handles `bin/` scripts pointing to parent `.exe`).
     #[cfg(target_os = "windows")]
     fn find_exe_from_path_bin(bin_name: &str, target_exe_name: &str) -> Option<PathBuf> {
-        let mut cmd = Command::new("where");
-        cmd.arg(bin_name);
-        cmd.creation_flags(CREATE_NO_WINDOW);
-        if let Ok(output) = cmd.output() {
-            if output.status.success() {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                for line in stdout.lines() {
-                    let path_buf = PathBuf::from(line.trim());
-                    if path_buf.exists() {
-                        if path_buf.file_name().and_then(|n| n.to_str()).map(|n| n.eq_ignore_ascii_case(target_exe_name)).unwrap_or(false) {
-                            return Some(path_buf);
-                        }
-                        // Check if located inside a bin/ subdirectory
-                        if let Some(parent) = path_buf.parent() {
-                            if parent.file_name().and_then(|n| n.to_str()).map(|n| n.eq_ignore_ascii_case("bin")).unwrap_or(false) {
-                                if let Some(grandparent) = parent.parent() {
-                                    let candidate = grandparent.join(target_exe_name);
-                                    if candidate.exists() {
-                                        return Some(candidate);
-                                    }
-                                }
-                            }
+        for path_buf in Self::find_all_in_path(bin_name) {
+            if path_buf
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.eq_ignore_ascii_case(target_exe_name))
+                .unwrap_or(false)
+            {
+                return Some(path_buf);
+            }
+            // Check if located inside a bin/ subdirectory
+            if let Some(parent) = path_buf.parent() {
+                if parent
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.eq_ignore_ascii_case("bin"))
+                    .unwrap_or(false)
+                {
+                    if let Some(grandparent) = parent.parent() {
+                        let candidate = grandparent.join(target_exe_name);
+                        if candidate.exists() {
+                            return Some(candidate);
                         }
                     }
                 }
@@ -946,55 +1218,49 @@ impl GitService {
         }
     }
 
-    /// Checks if a binary command exists in the system PATH.
+    /// Checks if a binary command exists in the system PATH without spawning a subprocess.
     pub fn is_bin_available(bin: &str) -> bool {
-        #[cfg(target_os = "windows")]
-        {
-            let mut cmd = Command::new("where");
-            cmd.arg(bin);
-            cmd.creation_flags(CREATE_NO_WINDOW);
-            cmd.output().map(|o| o.status.success()).unwrap_or(false)
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            Command::new("which")
-                .arg(bin)
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false)
-        }
+        !Self::find_all_in_path(bin).is_empty()
     }
 
     /// Detects installed editors by probing executables and standard installation paths silently.
+    /// Results are cached in process memory since installed IDEs rarely change within a session.
     pub fn detect_installed_editors() -> Vec<EditorInfo> {
-        let editors = vec![
-            ("vscode", "VS Code", "code", "code"),
-            ("antigravity", "Antigravity IDE", "antigravity", "bot"),
-            ("cursor", "Cursor", "cursor", "sparkles"),
-            ("windsurf", "Windsurf", "windsurf", "wind"),
-            ("explorer", "File Explorer", "explorer", "folder"),
-        ];
+        static EDITORS_CACHE: OnceLock<Vec<EditorInfo>> = OnceLock::new();
+        EDITORS_CACHE
+            .get_or_init(|| {
+                let editors = vec![
+                    ("vscode", "VS Code", "code", "code"),
+                    ("antigravity", "Antigravity IDE", "antigravity", "bot"),
+                    ("cursor", "Cursor", "cursor", "sparkles"),
+                    ("windsurf", "Windsurf", "windsurf", "wind"),
+                    ("explorer", "File Explorer", "explorer", "folder"),
+                ];
 
-        editors
-            .into_iter()
-            .map(|(id, name, bin, icon)| {
-                let available = if id == "explorer" {
-                    true
-                } else {
-                    Self::resolve_gui_binary(id).is_some() || Self::is_bin_available(bin)
-                };
+                editors
+                    .into_iter()
+                    .map(|(id, name, bin, icon)| {
+                        let available = if id == "explorer" {
+                            true
+                        } else {
+                            Self::resolve_gui_binary(id).is_some() || Self::is_bin_available(bin)
+                        };
 
-                EditorInfo {
-                    id: id.to_string(),
-                    name: name.to_string(),
-                    is_available: available,
-                    icon_name: icon.to_string(),
-                }
+                        EditorInfo {
+                            id: id.to_string(),
+                            name: name.to_string(),
+                            is_available: available,
+                            icon_name: icon.to_string(),
+                        }
+                    })
+                    .collect()
             })
-            .collect()
+            .clone()
     }
 
     /// Lists all local and remote branches for a repository, marking locks from sibling worktrees.
+    /// Uses a single `git for-each-ref` call across `refs/heads` and `refs/remotes` to halve
+    /// subprocess overhead when opening branch-picker modals.
     pub fn list_branches_for_worktree<P: AsRef<Path>>(
         repo_path: P,
         worktree_path: &str,
@@ -1005,8 +1271,7 @@ impl GitService {
         let raw_wt = Self::run_git(repo_root, &["worktree", "list", "--porcelain"])?;
         let worktrees = Self::parse_worktree_porcelain(&raw_wt);
 
-        let mut branch_to_worktree: std::collections::HashMap<String, String> =
-            std::collections::HashMap::new();
+        let mut branch_to_worktree: HashMap<String, String> = HashMap::new();
         let mut current_worktree_branch: Option<String> = None;
 
         for wt in &worktrees {
@@ -1019,68 +1284,72 @@ impl GitService {
             }
         }
 
-        // 2. Query local branches
-        let mut branches = Vec::new();
-        let local_raw = Self::run_git(
+        // 2. Query both local and remote branches in one invocation
+        let refs_raw = Self::run_git(
             repo_root,
-            &["branch", "--list", "--format=%(refname:lstrip=2)|||%(objectname:short)|||%(subject)"],
+            &[
+                "for-each-ref",
+                "--format=%(refname)%1f%(refname:lstrip=2)%1f%(objectname:short)%1f%(subject)",
+                "refs/heads",
+                "refs/remotes",
+            ],
         )?;
 
-        for line in local_raw.lines().filter(|l| !l.trim().is_empty()) {
-            let parts: Vec<&str> = line.split("|||").collect();
-            let short_name = parts.get(0).unwrap_or(&"").to_string();
-            let sha = parts.get(1).map(|s| s.to_string());
-            let msg = parts.get(2).map(|s| s.to_string());
+        let mut branches = Vec::new();
+        let mut local_names = HashSet::new();
+        let mut pending_remotes: Vec<(String, String, Option<String>, Option<String>)> = Vec::new();
 
-            let is_current = current_worktree_branch.as_deref() == Some(&short_name);
-            let locked_by = branch_to_worktree.get(&short_name).cloned();
-            let is_locked = locked_by.is_some() && !is_current;
+        for line in refs_raw.lines().filter(|l| !l.trim().is_empty()) {
+            let parts: Vec<&str> = line.splitn(4, '\x1f').collect();
+            if parts.len() < 4 {
+                continue;
+            }
+            let full_ref = parts[0].trim();
+            let stripped = parts[1].trim().to_string();
+            let sha = Some(parts[2].trim().to_string()).filter(|s| !s.is_empty());
+            let msg = Some(parts[3].trim().to_string());
 
-            branches.push(BranchEntry {
-                name: short_name.clone(),
-                short_name,
-                is_remote: false,
-                is_current,
-                is_locked_by_other: is_locked,
-                locked_worktree_path: if is_locked { locked_by } else { None },
-                last_commit_sha: sha,
-                last_commit_message: msg,
-            });
-        }
+            if full_ref.starts_with("refs/heads/") {
+                let is_current = current_worktree_branch.as_deref() == Some(stripped.as_str());
+                let locked_by = branch_to_worktree.get(&stripped).cloned();
+                let is_locked = locked_by.is_some() && !is_current;
+                local_names.insert(stripped.clone());
 
-        // 3. Query remote branches (excluding origin/HEAD)
-        if let Ok(remote_raw) = Self::run_git(
-            repo_root,
-            &["branch", "-r", "--format=%(refname:short)|||%(objectname:short)|||%(subject)"],
-        ) {
-            for line in remote_raw.lines().filter(|l| !l.trim().is_empty()) {
-                let parts: Vec<&str> = line.split("|||").collect();
-                let full_name = parts.get(0).unwrap_or(&"").to_string();
-                if full_name.contains("/HEAD") {
+                branches.push(BranchEntry {
+                    name: stripped.clone(),
+                    short_name: stripped,
+                    is_remote: false,
+                    is_current,
+                    is_locked_by_other: is_locked,
+                    locked_worktree_path: if is_locked { locked_by } else { None },
+                    last_commit_sha: sha,
+                    last_commit_message: msg,
+                });
+            } else if full_ref.starts_with("refs/remotes/") {
+                if stripped.contains("/HEAD") || full_ref.ends_with("/HEAD") {
                     continue;
                 }
-                let clean_name = full_name
+                let clean_name = stripped
                     .splitn(2, '/')
                     .nth(1)
-                    .unwrap_or(&full_name)
+                    .unwrap_or(&stripped)
                     .to_string();
+                pending_remotes.push((stripped, clean_name, sha, msg));
+            }
+        }
 
-                // Only add if not already present in local branches
-                if !branches.iter().any(|b| b.short_name == clean_name) {
-                    let sha = parts.get(1).map(|s| s.to_string());
-                    let msg = parts.get(2).map(|s| s.to_string());
-
-                    branches.push(BranchEntry {
-                        name: full_name,
-                        short_name: clean_name,
-                        is_remote: true,
-                        is_current: false,
-                        is_locked_by_other: false,
-                        locked_worktree_path: None,
-                        last_commit_sha: sha,
-                        last_commit_message: msg,
-                    });
-                }
+        for (full_name, clean_name, sha, msg) in pending_remotes {
+            if local_names.insert(clean_name.clone()) {
+                branches.push(BranchEntry {
+                    name: full_name,
+                    short_name: clean_name,
+                    is_remote: true,
+                    is_current: false,
+                    is_locked_by_other: false,
+                    locked_worktree_path: None,
+                    last_commit_sha: sha,
+                    last_commit_message: msg,
+                });
             }
         }
 
@@ -1530,6 +1799,72 @@ bare
         // 2. Batch query with empty list returns empty map safely
         let empty_map = GitService::get_batch_commit_info(path, &[]);
         assert!(empty_map.is_empty());
+    }
+
+    #[test]
+    fn test_parse_for_each_ref_with_ahead_behind_flags_merged_and_gone() {
+        let raw = concat!(
+            "main\x1f1111111111111111111111111111111111111111\x1f1111111\x1f\x1f0 0\x1fAlice\x1f2 hours ago\x1ffeat: root\n",
+            "feat/merged\x1f2222222222222222222222222222222222222222\x1f2222222\x1f\x1f0 3\x1fBob\x1f1 day ago\x1ffeat: landed\n",
+            "feat/gone\x1f3333333333333333333333333333333333333333\x1f3333333\x1f[gone]\x1f2 1\x1fCarol\x1f3 days ago\x1fwip: upstream deleted\n",
+            "feat/active\x1f4444444444444444444444444444444444444444\x1f4444444\x1f[ahead 1]\x1f1 0\x1fDan\x1f5 mins ago\x1ffeat: active work\n"
+        );
+
+        let snapshots = GitService::parse_for_each_ref_with_ahead_behind(raw, "main");
+        assert_eq!(snapshots.len(), 4);
+
+        // Default branch itself is never marked merged
+        assert_eq!(snapshots[0].name, "main");
+        assert!(!snapshots[0].is_merged);
+        assert!(!snapshots[0].is_remote_gone);
+
+        // 0 ahead of main -> merged
+        assert_eq!(snapshots[1].name, "feat/merged");
+        assert!(snapshots[1].is_merged);
+        assert!(!snapshots[1].is_remote_gone);
+
+        // [gone] track -> remote gone, 2 ahead -> not merged
+        assert_eq!(snapshots[2].name, "feat/gone");
+        assert!(!snapshots[2].is_merged);
+        assert!(snapshots[2].is_remote_gone);
+
+        // 1 ahead -> neither merged nor gone
+        assert_eq!(snapshots[3].name, "feat/active");
+        assert!(!snapshots[3].is_merged);
+        assert!(!snapshots[3].is_remote_gone);
+        assert_eq!(snapshots[3].subject, "feat: active work");
+    }
+
+    #[test]
+    fn test_resolve_common_git_dir_handles_linked_worktree_and_origin_head() {
+        let temp = tempfile::tempdir().unwrap();
+        let main_repo = temp.path().join("main-repo");
+        let git_dir = main_repo.join(".git");
+        std::fs::create_dir_all(git_dir.join("refs/remotes/origin")).unwrap();
+        std::fs::create_dir_all(git_dir.join("worktrees/wt-1")).unwrap();
+        std::fs::write(
+            git_dir.join("refs/remotes/origin/HEAD"),
+            "ref: refs/remotes/origin/develop\n",
+        )
+        .unwrap();
+        std::fs::write(git_dir.join("worktrees/wt-1/commondir"), "../..\n").unwrap();
+
+        let linked_wt = temp.path().join("linked-wt");
+        std::fs::create_dir_all(&linked_wt).unwrap();
+        std::fs::write(
+            linked_wt.join(".git"),
+            format!("gitdir: {}\n", git_dir.join("worktrees/wt-1").display()),
+        )
+        .unwrap();
+
+        assert_eq!(
+            GitService::get_default_branch(&main_repo).as_deref(),
+            Some("develop")
+        );
+        assert_eq!(
+            GitService::get_default_branch(&linked_wt).as_deref(),
+            Some("develop")
+        );
     }
 }
 

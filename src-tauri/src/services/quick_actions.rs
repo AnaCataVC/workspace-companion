@@ -216,11 +216,13 @@ impl QuickActionsService {
             });
         }
 
-        // Rayon inter-repo parallel execution; intra-repo sequential
-        let per_repo_previews: Vec<QuickActionPreview> = repos
-            .par_iter()
-            .map(|repo_root| Self::preview_single_repo(preset, repo_root))
-            .collect();
+        // Bounded Rayon inter-repo parallel execution; intra-repo sequential
+        let per_repo_previews: Vec<QuickActionPreview> = GitService::repo_pool().install(|| {
+            repos
+                .par_iter()
+                .map(|repo_root| Self::preview_single_repo(preset, repo_root))
+                .collect()
+        });
 
         let mut worktrees_to_remove = Vec::new();
         let mut worktrees_to_discard = Vec::new();
@@ -535,10 +537,13 @@ impl QuickActionsService {
                             }
                         }
 
-                        let group_results: Vec<QuickActionResult> = group_repos
-                            .par_iter()
-                            .map(|repo_root| Self::execute_single_repo(preset, repo_root))
-                            .collect();
+                        let group_results: Vec<QuickActionResult> =
+                            GitService::repo_pool().install(|| {
+                                group_repos
+                                    .par_iter()
+                                    .map(|repo_root| Self::execute_single_repo(preset, repo_root))
+                                    .collect()
+                            });
                         combined.extend(group_results);
                     }
 
@@ -554,17 +559,21 @@ impl QuickActionsService {
 
                     combined
                 } else {
+                    GitService::repo_pool().install(|| {
+                        repos
+                            .par_iter()
+                            .map(|repo_root| Self::execute_single_repo(preset, repo_root))
+                            .collect()
+                    })
+                }
+            } else {
+                // Bounded Rayon inter-repo parallel execution; intra-repo sequential
+                GitService::repo_pool().install(|| {
                     repos
                         .par_iter()
                         .map(|repo_root| Self::execute_single_repo(preset, repo_root))
                         .collect()
-                }
-            } else {
-                // Rayon inter-repo parallel execution; intra-repo sequential
-                repos
-                    .par_iter()
-                    .map(|repo_root| Self::execute_single_repo(preset, repo_root))
-                    .collect()
+                })
             };
 
         let mut worktrees_removed = 0;
