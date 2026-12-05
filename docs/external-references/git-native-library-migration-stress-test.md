@@ -1,6 +1,6 @@
 > **Created:** 2026-11-07
-> **Last Updated:** 2026-11-07
-> **Status:** Active
+> **Last Updated:** 2026-12-04
+> **Status:** Resolved via [ADR 0008](../adr/0008-unified-git-queries-local-gh-config-and-webview2-suspension.md) (Hybrid Fast-Path: direct `.git/` symref inspection + single `git for-each-ref`, retaining `git status --porcelain=v1 --no-ahead-behind` for LFS/CRLF safety)
 > **Scope:** Architecture / Git Subsystem Migration (Native Crate vs Git CLI)
 
 # Adversarial Stress-Test: Migrating Git Read Path to Native Rust Crates (`gix` / `git2`)

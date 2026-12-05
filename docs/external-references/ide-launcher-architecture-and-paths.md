@@ -1,5 +1,5 @@
 > **Created:** 2026-09-02
-> **Last Updated:** 2026-09-02
+> **Last Updated:** 2026-12-04
 
 # IDE & Editor Launcher Architecture & Windows Path Resolution
 
@@ -33,9 +33,9 @@ This caused:
 
 ## 3. Dynamic PATH & Custom Installation Resolution
 
-In addition to standard hardcoded directories, portable or custom installations are resolved via `where.exe <bin>`:
-- When `where.exe code` returns `<install_dir>\bin\code.cmd` or `<install_dir>\bin\code`, the parent directory `<install_dir>\Code.exe` is inspected.
-- If `<install_dir>\Code.exe` exists, it is selected as the primary launch target.
+In addition to standard installation directories, portable or custom installations are resolved directly in Rust via `std::env::split_paths` over `PATH` (zero `where.exe` subprocess spawns) and cached in process memory via `OnceLock`:
+- When `find_all_in_path("code")` locates `<install_dir>\bin\code.cmd` or `<install_dir>\bin\code`, the grandparent directory `<install_dir>\Code.exe` is inspected.
+- If `<install_dir>\Code.exe` exists, it is selected as the primary Win32 GUI launch target.
 
 ---
 

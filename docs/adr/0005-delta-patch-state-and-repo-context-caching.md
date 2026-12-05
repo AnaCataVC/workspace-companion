@@ -1,7 +1,7 @@
 # ADR 0005: Delta-Patch State Updates and Repo-Wide Context Caching Over Full Rescans
 
 ## Status
-Accepted
+Accepted (Partially amended by [ADR 0008](0008-unified-git-queries-local-gh-config-and-webview2-suspension.md): `build_repo_orphan_context` now uses direct `.git/` inspection + a single `git for-each-ref` call instead of `branch -vv`/`--merged`, and intra-repo worktree enrichment runs sequentially on a bounded inter-repo Rayon pool)
 
 ## Context
 The initial implementation treated every worktree mutation (create, delete, branch checkout) as a trigger for a full rescan: `scan_worktrees` re-walked every configured watch folder and re-shelled out to `git` for every worktree in every repository, and the frontend cleared its entire `scannedRepos` store before repopulating it from the resulting `repo-scanned` events.

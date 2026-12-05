@@ -7,12 +7,12 @@
 [English](README.md) | [Español](README.es.md)
 
 [![CI](https://github.com/AnaCataVC/workspace-companion/actions/workflows/ci.yml/badge.svg)](https://github.com/AnaCataVC/workspace-companion/actions/workflows/ci.yml)
-[![Rust](https://img.shields.io/badge/Rust-1.97%2B-orange?logo=rust&logoColor=white)](https://www.rust-lang.org/)
-[![Tauri v2](https://img.shields.io/badge/Tauri-v2-blue?logo=tauri&logoColor=white)](https://v2.tauri.app)
-[![Svelte 5](https://img.shields.io/badge/Svelte-v5-ff3e00?logo=svelte&logoColor=white)](https://svelte.dev)
-[![TailwindCSS](https://img.shields.io/badge/TailwindCSS-v3-38bdf8?logo=tailwindcss&logoColor=white)](https://tailwindcss.com)
-[![GitHub CLI](https://img.shields.io/badge/GitHub%20CLI-Integrated-2088FF?logo=github&logoColor=white)](https://cli.github.com)
-[![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+[![Rust](https://img.shields.io/badge/Rust-1.97%2B-orange?style=flat&logo=rust&logoColor=white)](https://www.rust-lang.org/)
+[![Tauri v2](https://img.shields.io/badge/Tauri-v2-blue?style=flat&logo=tauri&logoColor=white)](https://v2.tauri.app)
+[![Svelte 5](https://img.shields.io/badge/Svelte-v5-ff3e00?style=flat&logo=svelte&logoColor=white)](https://svelte.dev)
+[![TailwindCSS](https://img.shields.io/badge/TailwindCSS-v3-38bdf8?style=flat&logo=tailwindcss&logoColor=white)](https://tailwindcss.com)
+[![GitHub CLI](https://img.shields.io/badge/GitHub%20CLI-Integrated-2088FF?style=flat&logo=github&logoColor=white)](https://cli.github.com)
+[![License](https://img.shields.io/badge/License-MIT-green?style=flat)](LICENSE)
 
 ---
 
@@ -24,9 +24,9 @@
 - 💻 **Lanzadores Independientes de IDE y Terminal**: Lanzamiento configurable en 1 clic para editores de código (VS Code, Antigravity IDE, Cursor, Windsurf) y consolas (Windows Terminal, PowerShell, CMD, Git Bash, AGY CLI) con toggle opcional para mostrar u ocultar el botón de terminal.
 - 🧹 **Limpiador Seguro de Worktrees Huérfanos**: Detecta ramas mergeadas o eliminadas remotamente con validación previa de cambios sin commitear para evitar pérdida accidental de código.
 - 🌿 **Limpiador de Ramas y Cajón Inline por Repositorio**: Inspecciona ramas locales sin worktree directamente dentro de la tarjeta de cada repositorio (cajón desplegable para crear un worktree o borrar una rama obsoleta en 1 clic) o usa la vista dedicada **Branches** para limpieza masiva multi-repositorio compartiendo filtros por `@cuenta`. La rama por defecto y las ramas activas están estrictamente protegidas.
-- 🔄 **Conmutador de Cuentas GitHub CLI en 1 Clic**: Alterna de forma inmediata entre cuentas de trabajo y personales (`gh auth switch`).
-- ⚡ **Sync to Main en 1 Clic y Acciones Rápidas en 2 Zonas**: Lleva todos tus repositorios vigilados (o el subconjunto filtrado activo) a `main`/`master` ejecutando `git fetch --all --prune` + `git pull --ff-only` en 1 clic —omitiendo de forma segura worktrees sucios o ramas bloqueadas y agrupando credenciales `gh auth` por `@cuenta`—, junto con los preajustes acotados de limpieza masiva (`Discard Changes`, `Nuke Worktrees`, `Clean Branches` y `Total Fresh Start` en 5 fases) protegidos por auditoría previa e interruptores armados.
-- 🪟 **Ventana de Escritorio Integrada con el System Tray**: Permanece en la bandeja consumiendo menos de 40 MB de RAM y se abre junto al ícono del tray.
+- 🔄 **Conmutador de Cuentas GitHub CLI en 1 Clic**: Lee perfiles locales de `hosts.yml` en `< 1 ms` sin latencia de red y alterna de inmediato entre cuentas de trabajo y personales (`gh auth switch`).
+- ⚡ **Sync to Main en 1 Clic y Acciones Rápidas en 2 Zonas**: Lleva todos los repositorios vigilados (o el subconjunto filtrado activo) a `main`/`master` ejecutando `git fetch --all --prune` + `git pull --ff-only` en 1 clic —omitiendo de forma segura worktrees sucios o ramas bloqueadas y agrupando credenciales `gh auth` por `@cuenta`—, junto con los preajustes acotados de limpieza masiva (`Discard Changes`, `Nuke Worktrees`, `Clean Branches` y `Total Fresh Start`) protegidos por auditoría previa e interruptores armados.
+- 🪟 **Ventana de Escritorio con System Tray y Suspensión de Memoria**: Permanece silenciosamente en la bandeja del sistema suspendiendo la memoria de WebView2 (`TrySuspend` + objetivo de memoria reducido) al ocultarse y reactivándose al instante junto al ícono del tray.
   - **Mostrar/ocultar**: un clic en el ícono del tray, o **Alt+Space** desde cualquier lugar (atajo global; si otra aplicación ya lo usa, el tray sigue funcionando).
   - **Ocultar**: la **X** de la ventana y **Esc** (sin ningún diálogo abierto) ocultan el panel en la bandeja en vez de cerrar la aplicación; para salir, usa el menú del tray.
   - **Siempre visible (Pin)**: la ventana permanece visible como una aplicación estándar sin desaparecer al moverla o cambiar de foco; el botón **Pin** alterna *Always on Top* para mantenerla encima de otras ventanas. El estado del pin se guarda y se restaura al volver a abrir la aplicación.
@@ -68,19 +68,19 @@ Workspace Companion automatiza operaciones Git de alto impacto sin arriesgar la 
 ---
 
 ### 3. Tecnologías Utilizadas
-- **Backend**: Rust 1.97+, Tauri v2 (`TrayIconBuilder`, `tauri-plugin-positioner`, `tauri-plugin-global-shortcut`).
+- **Backend**: Rust 1.97+, Tauri v2 (`TrayIconBuilder`, `tauri-plugin-positioner`, `tauri-plugin-global-shortcut`, `tauri-plugin-single-instance`).
 - **Frontend**: Svelte 5, TypeScript, Tailwind CSS, Lucide Icons.
-- **Integración con el SO**: Protocolo Porcelain de Git, GitHub CLI (`gh`), Win32 `CREATE_NO_WINDOW`.
+- **Integración con el SO**: Protocolos Porcelain y `for-each-ref` de Git, GitHub CLI (`gh` + lectura local de `hosts.yml`), Win32 `CREATE_NO_WINDOW` y APIs de suspensión de memoria de WebView2 (`ICoreWebView2_3::TrySuspend`).
 
 ---
 
 ### 4. Aprendizajes Clave y Decisiones Arquitectónicas
 - **Ergonomía de subprocesos en Windows**: Suprimir ventanas de consola emergentes al invocar `git` y `gh` en segundo plano mediante flags Win32 (`CREATE_NO_WINDOW`).
-- **Disambiguación entre IDE y CLI**: Diferenciar entre aplicaciones GUI de escritorio (ej. `Antigravity.exe`) y utilidades CLI auxiliares (`agy.exe`) para un lanzamiento predecible del espacio de trabajo.
+- **Disambiguación entre IDE y CLI**: Diferenciar entre aplicaciones GUI de escritorio (ej. `Antigravity.exe`) y utilidades CLI auxiliares (`agy.exe`) —resolviendo `PATH` directamente en Rust sin invocar `where.exe`— para un lanzamiento instantáneo y sin consola.
 - **Migración resiliente de configuración**: Uso de `#[serde(default)]` en Rust y nullish coalescing en TypeScript para garantizar compatibilidad hacia atrás total y prevenir fallos de deserialización al extender el esquema de configuración.
-- **Guardas de seguridad en herramientas destructivas**: Validación preventiva obligatoria (`git status --porcelain`) antes de ejecutar `git worktree remove`.
-- **Caché de contexto por repositorio y actualizaciones parciales**: Calcular los datos de detección de huérfanos (rama por defecto, `branch -vv`, `branch --merged`) una sola vez por repositorio, en vez de una vez por worktree, reduce ~5x los subprocesos lanzados en repos con varios worktrees ([ver benchmark reproducible](docs/benchmarks/context-caching-benchmark.md)); parchar la lista de worktrees en memoria tras una sola mutación evita que la interfaz parpadee vacía.
-- **Limpieza masiva atómica y aislamiento de bloqueos en Git**: Encadenar operaciones destructivas en múltiples repositorios exige una concurrencia estrictamente acotada: paralelizar entre repositorios independientes mediante Rayon (`par_iter`), manteniendo una ejecución estrictamente secuencial dentro de cada repositorio para evitar colisiones por `.git/index.lock` y bloqueos de archivos en Windows.
+- **Guardas de seguridad en herramientas destructivas**: Validación preventiva obligatoria (`git status --porcelain`) antes de ejecutar `git worktree remove`, junto con propagación *fail-closed* si falla la verificación de referencias antes de eliminar ramas.
+- **Consulta unificada en un paso y actualizaciones parciales**: Resolver la rama principal inspeccionando `.git/` en memoria (`0` subprocesos) y consolidar ramas, estado `[gone]`, alcance de merge y metadatos de commit en una única llamada `git for-each-ref` reduce entre **15x y 30x** los subprocesos en repositorios con múltiples worktrees ([ver benchmark reproducible](docs/benchmarks/context-caching-benchmark.md)); parchar el estado en memoria y agrupar eventos con `requestAnimationFrame` mantiene la interfaz fluida sin re-escaneos completos.
+- **Concurrencia acotada y suspensión de WebView2**: Ejecutar operaciones Git entre repositorios sobre un pool Rayon acotado (`2..=6` hilos) manteniendo secuencialidad estricta dentro de cada repositorio evita colisiones de `.git/index.lock` y picos de CPU en Windows Defender, mientras `ICoreWebView2_3::TrySuspend` reduce la RAM en segundo plano en la bandeja del sistema.
 
 ---
 
@@ -114,7 +114,7 @@ Workspace Companion implementa una pirámide integral de pruebas automatizadas q
 # Ejecutar suite de pruebas backend en Rust (Unitarias, Integración y Benchmarks)
 cd src-tauri; cargo test; cd ..
 
-# Ejecutar benchmark reproducible de caché de contexto (~5x reducción de subprocesos)
+# Ejecutar benchmark reproducible de consulta unificada (15x-30x reducción de subprocesos)
 cd src-tauri; cargo test --test context_caching_benchmark -- --nocapture; cd ..
 
 # Verificación de tipos en frontend y compilación de producción
@@ -123,15 +123,15 @@ npm run build
 ```
 
 **Quality Gates Automatizados en CI:**
-- 🛡️ **Repositorios Git Temporales y Desechables**: Repositorios reales generados con `tempfile` que validan 9 escenarios ortogonales: worktrees limpios y sucios, `HEAD` desacoplado, ramas remotas eliminadas, ramas mergeadas, protección de ramas principales, auditoría de commits sin pushear, worktrees bloqueados (`git worktree lock`), rutas largas de Windows y eliminación segura de carpetas.
-- ⚡ **Cero Regresiones y Concurrencia Acotada**: 100% de éxito en pruebas automatizadas con límites estrictos de concurrencia (Rayon `par_iter` entre repositorios; secuencial dentro de cada repositorio para eliminar bloqueos de `.git/index.lock`).
+- 🛡️ **Repositorios Git Temporales y Desechables**: Repositorios reales generados con `tempfile` que validan escenarios ortogonales de integración: worktrees limpios y sucios, `HEAD` desacoplado, ramas remotas eliminadas, ramas mergeadas, protección de ramas principales, auditoría de commits sin pushear, worktrees bloqueados (`git worktree lock`), rutas largas de Windows y eliminación segura de carpetas.
+- ⚡ **Cero Regresiones y Concurrencia Acotada**: 100% de éxito en pruebas automatizadas con límites estrictos de concurrencia (pool Rayon acotado entre repositorios; secuencial dentro de cada repositorio para eliminar bloqueos de `.git/index.lock`).
 
 ---
 
 ### 6. Documentación y Decisiones Arquitectónicas
 - 🧭 [Guía de Interfaz de Usuario y Navegación](docs/ui-guide.md)
 - 📖 [Arquitectura Técnica y Diseño](docs/architecture.md)
-- 📊 [Benchmark: Reducción de Subprocesos y Caché de Contexto](docs/benchmarks/context-caching-benchmark.md)
+- 📊 [Benchmark: Reducción de Subprocesos y Consulta Unificada de Contexto](docs/benchmarks/context-caching-benchmark.md)
 - 🏛️ [Registro de Decisiones Arquitectónicas (ADRs)](docs/adr/)
   - [ADR 0001: Integración con System Tray y Posicionamiento de Ventana](docs/adr/0001-tauri-v2-system-tray-and-window-positioning.md)
   - [ADR 0002: Flag Win32 de Creación de Subprocesos](docs/adr/0002-windows-subprocess-no-window-flag.md)
@@ -140,6 +140,7 @@ npm run build
   - [ADR 0005: Actualizaciones Parciales de Estado y Caché de Contexto por Repositorio](docs/adr/0005-delta-patch-state-and-repo-context-caching.md)
   - [ADR 0006: Guardas de Seguridad del Limpiador de Ramas](docs/adr/0006-branch-cleaner-safety-guards.md)
   - [ADR 0007: Arquitectura de Acciones Rápidas y Limpieza Masiva Atómica](docs/adr/0007-quick-actions-and-atomic-bulk-cleanup.md)
+  - [ADR 0008: Consultas Git Unificadas, Configuración Local de GitHub CLI y Suspensión de WebView2](docs/adr/0008-unified-git-queries-local-gh-config-and-webview2-suspension.md)
   - [Contrato Formal: Acciones Rápidas y Limpieza Masiva](docs/contracts/quick-actions-and-bulk-cleanup.contract.md)
 - 🤝 [Guía de Contribución](CONTRIBUTING.md)
 

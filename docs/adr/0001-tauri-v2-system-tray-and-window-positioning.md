@@ -1,7 +1,7 @@
 # ADR 0001: Tauri v2 System Tray and Window Positioning
 
 ## Status
-Accepted
+Accepted (Amended by [ADR 0008](0008-unified-git-queries-local-gh-config-and-webview2-suspension.md): window stays visible on blur with optional *Always on Top* pinning, and suspends WebView2 memory via `TrySuspend` when hidden to the tray)
 
 ## Context
 Developers need instant access to their Git worktrees and GitHub profiles without keeping a heavy GUI open in the taskbar. Traditional background applications either consume significant memory or cause intrusive window popups.

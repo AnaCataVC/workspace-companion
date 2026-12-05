@@ -1,26 +1,26 @@
-# Benchmark: Subprocess Reduction & Context Caching (ADR 0005)
+# Benchmark: Subprocess Reduction & Unified Context Caching (ADR 0005 & ADR 0008)
 
-This benchmark provides reproducible evidence for the performance optimizations documented in [ADR 0005: Delta-Patch State Updates and Repo-Wide Context Caching Over Full Rescans](../adr/0005-delta-patch-state-and-repo-context-caching.md).
+This benchmark provides reproducible empirical evidence for the repository context optimizations documented in [ADR 0005](../adr/0005-delta-patch-state-and-repo-context-caching.md) and [ADR 0008](../adr/0008-unified-git-queries-local-gh-config-and-webview2-suspension.md).
 
 ---
 
 ## 1. Problem Statement & Hypothesis
 
-Prior to ADR 0005, each worktree entry in a repository independently queried repo-wide Git facts:
-1. `git symbolic-ref` / default branch resolution (`1-2` calls).
+Prior to context caching, each worktree entry in a repository independently queried repo-wide Git facts:
+1. `git symbolic-ref` / default branch resolution (`1–2` calls).
 2. `git branch -vv` to detect upstream deletion (`[gone]`) (`1` call).
 3. `git branch --merged <default_branch>` to detect merged branches (`1` call).
 
-In a repository with $N$ worktrees, this naive approach spawned $3N$ to $5N$ subprocesses, resulting in linear $O(N)$ execution latency and process contention on Windows.
+In a repository with $N$ worktrees, this naive approach spawned $3N$ to $5N$ subprocesses, resulting in linear $O(N)$ execution latency and `CreateProcessW` / Windows Defender filter contention.
 
 ### Architectural Optimization
-By computing the repository-wide facts exactly once per scan via `GitService::build_repo_orphan_context` (`3` Git calls total per repository) and sharing this immutable `RepoOrphanContext` across all $N$ worktree evaluations in-memory, the number of subprocesses drops from $O(N)$ to $O(1)$ relative to the worktree count.
+`GitService::build_repo_orphan_context` resolves the default branch via direct `.git/` filesystem inspection (`0` subprocesses) and captures all local branch tips, upstream `[gone]` flags, merge reachability (`%(ahead-behind:...)`), and commit metadata in **1 single `git for-each-ref` subprocess** per repository. All $N$ worktrees and the Branch Cleaner then evaluate status in memory in $O(1)$ lookups.
 
 ---
 
 ## 2. Reproducible Empirical Results
 
-The benchmark is executed against a real, disposable temporary Git repository created via `tempfile` and tested across varying worktree/branch densities.
+The benchmark executes against a real, disposable temporary Git repository created via `tempfile` across varying worktree/branch densities.
 
 ### Test Execution Command
 ```powershell
@@ -30,20 +30,20 @@ cargo test --test context_caching_benchmark -- --nocapture
 
 ### Benchmark Measurement Matrix
 
-| Worktrees ($N$) | Naive Subprocesses | Cached Subprocesses | Subprocess Reduction | Latency: Naive | Latency: Cached | Effective Speedup |
+| Worktrees ($N$) | Naive Subprocesses | Unified Subprocesses | Subprocess Reduction | Latency: Naive | Latency: Unified | Effective Speedup |
 | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **1** | 3 | 3 | **1.0x** | ~888 ms | ~904 ms | **1.0x** |
-| **3** | 9 | 3 | **3.0x** | ~2,711 ms | ~880 ms | **3.1x** |
-| **5** | 15 | 3 | **5.0x** | ~4,503 ms | ~889 ms | **5.1x** |
-| **10** | 30 | 3 | **10.0x** | ~9,038 ms | ~887 ms | **10.2x** |
+| **1** | 3 | 1 | **3.0x** | ~423 ms | ~153 ms | **2.8x** |
+| **3** | 9 | 1 | **9.0x** | ~1,556 ms | ~118 ms | **13.2x** |
+| **5** | 15 | 1 | **15.0x** | ~1,974 ms | ~105 ms | **18.9x** |
+| **10** | 30 | 1 | **30.0x** | ~4,126 ms | ~128 ms | **32.3x** |
 
-> **Key Takeaway:** For a standard repository with 5 worktrees, subprocess spawning drops by **5.0x** (15 processes down to 3), and scan latency is reduced from **4.5 seconds to 889 milliseconds** (a **5.1x** speedup), keeping the desktop UI responsive and eliminating process thrashing.
+> **Key Takeaway:** For a repository with 5 worktrees, context subprocess spawning drops by **15.0x** (15 processes down to 1) and latency drops from **~1.97 seconds to ~105 milliseconds** (**18.9x** faster). At 10 worktrees, latency drops from **~4.13 seconds to ~128 milliseconds** (**32.3x** faster).
 
 ---
 
 ## 3. Output Parity & Invariant Verification
 
-The benchmark asserts that for every $N \in \{1, 3, 5, 10\}$:
-$$\text{Output}(\text{Naive}) \equiv \text{Output}(\text{Cached})$$
+The benchmark asserts across every tested density $N \in \{1, 3, 5, 10\}$ that:
+$$\text{Output}(\text{Naive}) \equiv \text{Output}(\text{Unified})$$
 
-Both engines produce identical boolean status tuples `(is_remote_gone, is_merged)` for every evaluated branch, guaranteeing zero behavioral drift.
+Both engines produce identical boolean status tuples `(is_merged, is_remote_gone)` for every evaluated branch, guaranteeing zero behavioral drift.

@@ -1,4 +1,4 @@
-# 🏗️ Technical Architecture & Design
+# Technical Architecture & Design
 
 This document details the system architecture, component breakdown, concurrency model, and data contracts for **Worktree & Workspace Companion**.
 
@@ -10,113 +10,89 @@ This document details the system architecture, component breakdown, concurrency 
 
 ```mermaid
 graph TD
-    User([User / System Tray]) -->|Click Tray Icon / Hotkey| Window[Floating Spotlight Window]
-    Window -->|Svelte 5 UI| Frontend[Frontend Stores & Components]
-    Frontend -->|Tauri IPC invoke| Commands[Rust IPC Commands]
-    Commands -->|Modular Services| Services[Rust Services Layer]
-    Services -->|CREATE_NO_WINDOW| GitCLI[Git CLI Engine]
-    Services -->|CREATE_NO_WINDOW| GhCLI[GitHub CLI Engine]
-    Services -->|Local Storage| ConfigEngine[Config & Watch Folders Engine]
+    User(["User / System Tray"]) -->|"Click Tray Icon / Alt+Space"| Window["Floating Dashboard Window"]
+    Window -->|"Svelte 5 UI"| Frontend["Frontend Stores & Components"]
+    Frontend -->|"Tauri IPC invoke / events"| Commands["Rust IPC Commands"]
+    Commands -->|"Bounded Rayon Pool"| Services["Rust Services Layer"]
+    Services -->|"Porcelain & for-each-ref"| GitCLI["Git CLI & Direct .git Reader"]
+    Services -->|"Local hosts.yml / switch"| GhCLI["GitHub CLI Engine"]
+    Services -->|"Atomic JSON"| ConfigEngine["Config & Watch Folders Engine"]
 ```
 
 ---
 
 ## 2. Backend Architecture (`src-tauri/`)
 
-The Rust backend handles low-level OS interactions, system tray lifecycle, and safe subprocess execution.
+The Rust backend handles low-level OS interactions, system tray and WebView2 memory lifecycle, and bounded subprocess execution.
 
 ### Key Subsystems:
 
-1. **System Tray & Window Lifecycle (`tray.rs`)**:
-   - Manages the tray icon using `tauri::tray::TrayIconBuilder`.
-   - Utilizes `tauri-plugin-positioner` to position the floating dashboard adjacent to the taskbar.
-   - Listens to window focus events (`tauri::WindowEvent::Focused(false)`) to automatically hide the window when unfocused (*Spotlight auto-hide*).
+1. **System Tray, Global Shortcut & WebView2 Memory Lifecycle (`tray.rs`, `lib.rs`, `tauri.conf.json`)**:
+   - Enforces single-instance execution via `tauri-plugin-single-instance` (focusing the existing window on secondary launches).
+   - Manages the tray icon using `tauri::tray::TrayIconBuilder` and positions the window adjacent to the tray via `tauri-plugin-positioner`.
+   - Toggles visibility on single left-click or global `Alt+Space` (`tauri-plugin-global-shortcut`). `CloseRequested` (`X`) and top-level `Escape` hide the window to the tray instead of quitting; the pin button toggles `Always on Top` (`set_always_on_top`).
+   - **WebView2 Memory Suspension (ADR 0008)**: On Windows, hiding the panel invokes `SetIsVisible(false)`, lowers memory target via `COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW`, and calls `ICoreWebView2_3::TrySuspend` (deferring until `busy` clears when a scan or action is running). Reopening calls `Resume()` and restores normal target level. `tauri.conf.json` configures window-scoped `additionalBrowserArgs` (`--renderer-process-limit=1` and disabled background browser features) without polluting spawned child process environments.
 
 2. **Git Engine & Process Service (`services/git.rs`)**:
-   - Parses machine-readable output from `git worktree list --porcelain` and `git status --porcelain`.
-   - Detects active worktrees, detached HEAD states, locked worktrees, and dirty working trees.
-   - Executes commands with Windows creation flag `CREATE_NO_WINDOW = 0x08000000` and detached standard I/O (`Stdio::null()`) to eliminate terminal popups.
+   - Parses machine-readable output from `git worktree list --porcelain` and `git status --porcelain=v1 --no-ahead-behind`.
+   - Resolves shared `.git` directories (`resolve_common_git_dir`, supporting root `.git/`, linked worktree `.git` files + `commondir`, and bare repos) and default branches (`refs/remotes/origin/HEAD`, `refs/heads/main`, `refs/heads/master`, `packed-refs`) directly in Rust with zero subprocesses.
+   - Captures all local branch tips, upstream `[gone]` flags, merge reachability (`%(ahead-behind:...)`), and commit metadata in **one unified `git for-each-ref` call** (`%1f` field separator), propagating any corrupt-ref failure fail-closed via `branch_query_error` (ADR 0008).
+   - Executes subprocesses with Windows creation flag `CREATE_NO_WINDOW = 0x08000000`, `-c core.longpaths=true`, `GIT_TERMINAL_PROMPT=0`, `GIT_OPTIONAL_LOCKS=0`, and `Stdio::null()`.
+   - Provides a shared bounded worker pool `GitService::repo_pool()` (`wc-git-*`, `2..=6` threads) for inter-repository concurrency.
    - Provides decoupled, zero-console launchers:
-     - `open_in_editor`: Resolves native Win32 GUI executables directly via `resolve_gui_binary` (inspecting User `%LOCALAPPDATA%`, System `%ProgramFiles%`, Insiders, and dynamic PATH parent un-nesting) to launch VS Code (`Code.exe`), Antigravity IDE (`Antigravity.exe`), Cursor (`Cursor.exe`), or Windsurf (`Windsurf.exe`) instantly with 0 console windows.
+     - `open_in_editor`: Resolves native Win32 GUI executables directly via `resolve_gui_binary` (`%LOCALAPPDATA%`, `%ProgramFiles%`, Insiders, and in-process `std::env::split_paths` un-nesting without spawning `where.exe`), cached in `OnceLock`.
      - `open_in_terminal`: Dispatches to terminal environments (Windows Terminal `wt`, PowerShell, CMD, Git Bash, AGY CLI) with fallback cascade.
-   - `CreateWorktreeResult`/`CheckoutBranchResult` carry a fully-enriched `worktree_info` for the one worktree they affected, letting the frontend patch its list in place instead of re-scanning (see ADR 0005).
-   - Every command handler that shells out to `git` runs its blocking work inside `tauri::async_runtime::spawn_blocking`, so a slow subprocess never stalls a Tokio worker thread handling other IPC calls.
+   - `CreateWorktreeResult`/`CheckoutBranchResult` carry a freshly enriched `worktree_info` for delta-patching in the frontend (ADR 0005), and all blocking handlers run inside `tauri::async_runtime::spawn_blocking`.
 
 3. **GitHub CLI Service (`services/gh.rs`)**:
-   - Queries authenticated GitHub accounts via `gh auth status`.
-   - Switches active identities seamlessly via `gh auth switch --hostname github.com -u <user>`.
-   - Invoked concurrently with, and never blocking, editor/terminal launches and worktree creation — `gh`'s auth state is a config file read fresh at call time, not something the launch action needs to wait on.
+   - Reads authenticated GitHub accounts and active identity directly from local `%APPDATA%\GitHub CLI\hosts.yml` (or `GH_CONFIG_DIR/hosts.yml`) in `< 1 ms` with zero network I/O and zero credential exposure, falling back to `gh auth status` only if local config is absent.
+   - Switches active identities via `gh auth switch --hostname github.com -u <user>` concurrently without blocking IDE/terminal launches.
 
 4. **Orphaned Worktree Cleaner (`services/worktree_cleaner.rs`)**:
-   - Compares local worktree branches against remote upstream tracking branches.
-   - Identifies branches deleted or merged on the remote.
-   - Enforces pre-flight dirty checks (`git status --porcelain`) to guarantee no uncommitted work is deleted.
-   - Computes the repo-wide orphan context (default branch, `branch -vv`, `branch --merged`) once per repository (`build_repo_orphan_context`) and reuses it for every worktree in that repo, instead of recomputing it per worktree.
-   - Per-worktree enrichment (`enrich_worktree_info`: dirty check, last-commit info, orphan check) runs in parallel across a repository's worktrees via `rayon::par_iter_mut`, and is also reachable standalone through `build_single_worktree_info` for a single worktree path.
-   - Leverages `rayon` for parallel repository discovery across configured watch folders and parallel per-repo scanning.
+   - Discovers repositories across watched folders in parallel on `GitService::repo_pool()`.
+   - Computes `RepoOrphanContext` once per repository (`build_repo_orphan_context`) and enriches worktrees sequentially within each repository (`worktrees.iter_mut()`) to avoid `.git/index` lock contention and nested thread bursts, querying `git show -s` only when detached-HEAD commits are not already present in the branch-tip snapshot.
+   - Enforces pre-flight dirty checks (`git status --porcelain=v1 --no-ahead-behind`) and resilient long-path fallback cleanup (`force_remove_directory` with verbatim `\\?\` paths, readonly flag stripping, and safe symlink unlinking).
 
 5. **Branch Cleaner (`services/branch_cleaner.rs`)**:
-   - Lists every local branch in a repository — not only ones with a worktree — via
-     `GitService::list_local_branches_with_status`, flagging each as current, default, merged,
-     remote-gone, and/or checked out (in the main worktree or a linked one).
-   - `remove_branches_batch` re-derives that status per repository immediately before deleting,
-     rather than trusting the caller's targets, so the default branch and any checked-out branch are
-     never deletable — not even with `force` — regardless of what the frontend last scanned. See
-     ADR 0006.
-   - Deletion itself uses `git branch -d` (git's own refusal for unmerged branches) with a safe
-     fallback to `-D` if Git refuses solely because `HEAD` is not on the default branch and the branch
-     was verified `is_merged: true`. Unmerged branches strictly require explicit `force: true` (`-D`).
-   - Shares `RepoOrphanContext` and the merged/gone classification logic with the orphaned worktree
-     cleaner via `GitService::branch_status_flags`, so the two features can't disagree about what
-     counts as merged or gone.
+   - Evaluates local branches in memory via `GitService::list_local_branches_with_context` during repository scans, and re-verifies status server-side immediately prior to `remove_branches_batch` so default and checked-out branches can never be deleted (ADR 0006).
+   - Uses `git branch -d` with safe fallback to `-D` when `HEAD` is off the default branch and `is_merged` was verified against the default branch.
 
-6. **Configuration Service (`services/config.rs`)**:
-   - Manages user preferences, watched root folders, default editor, default terminal, and terminal button visibility.
-   - Employs atomic write commits (`.tmp` swap) and `#[serde(default)]` annotations for backward compatibility.
+6. **Quick Actions & Bulk Cleanup Service (`services/quick_actions.rs`)**:
+   - Implements non-destructive multi-repo synchronization (`SyncDefaultBranch`: `git fetch --all --prune`, dirty/lock pre-flight guards, `git pull --ff-only`, and per-`@account` `gh auth` grouping) alongside bounded destructive cleanup presets (`DiscardUncommitted`, `NukeWorktrees`, `CleanBranches`, `TotalFreshStart`) on `GitService::repo_pool()` (ADR 0007).
+
+7. **Configuration Service (`services/config.rs`)**:
+   - Manages user preferences, watched root folders, default editor/terminal, view density, and pin state using atomic `.tmp` swaps and `#[serde(default)]` backward compatibility.
 
 ---
 
 ## 3. Frontend Architecture (`src/`)
 
-The frontend is built with **Svelte 5** leveraging modern reactive stores and clean component modularity.
+The frontend is built with **Svelte 5** leveraging reactive stores and shared micro-components across Compact and Detailed view densities.
 
 ### Directory Structure:
 - `src/lib/components/`:
-  - `Header.svelte`: Top bar with GitHub active account badge, search bar, and action triggers.
-  - `AccountFilterBar.svelte`: Filter worktrees by GitHub profile / organization.
-  - `WorktreeList.svelte`, `WorktreeCard.svelte` & `WorktreeItemRow.svelte`: Worktree list components displaying branch details, status badges, lock indicators, and 1-click IDE/Terminal launchers. Both views share `DirtyDiffPopover.svelte` for the hover-triggered dirty-file diff, so neither view can drift out of parity with the other.
-  - `DirtyDiffPopover.svelte`: Lazy, debounced fetch-and-display of a worktree's uncommitted diff summary, reused by both the Compact and Detailed views.
-  - `NewWorktreeModal.svelte`: Modal to create a new worktree from existing or new branches.
-  - `BranchSwitcherModal.svelte`: Quick switcher to checkout branches, with arrow-key + Enter keyboard navigation over the filtered branch list.
-  - `RemoveWorktreeModal.svelte`: Single-worktree removal dialog with pre-flight safety summaries.
-  - `WatchFoldersModal.svelte`: Configuration dialog for repository root scan paths, default IDE, and default terminal.
-  - `GhAccountModal.svelte`: Account switcher modal.
-  - `BranchList.svelte`, `BranchItemRow.svelte` & `BranchCard.svelte`: Branch Cleaner list grouped by repository, in the same Compact/Detailed densities as the worktree list. Neither branch view carries a per-branch delete action — branch deletion is batch-only by design, so the reviewed batch flow stays the single destructive path.
-  - `BranchStatusBadges.svelte`: The Default / In-worktree / Merged / Remote-gone badge set, shared by the row and the card so the two densities can't describe the same branch differently.
-  - `BranchFilterBar.svelte`: Status filter chips (All/Merged/Remote gone/Protected) for the Branch Cleaner, same single-pass tally pattern as `AccountFilterBar.svelte`, plus the cross-repository "select all filtered" control.
-  - `DiscardChangesPanel.svelte`: Confirmation panel to permanently discard uncommitted worktree changes (`git reset --hard` + `git clean -ffd`) with an arming timer delay, file preview, error reporting, and safe unmount cleanup.
-  - `BranchBatchDeleteModal.svelte` & `BranchActionBar.svelte`: Branch Cleaner's review/confirm modal and floating selection dock, mirroring `BatchDeleteModal.svelte`/`BatchActionBar.svelte` with "unmerged" in place of "dirty".
+  - `Header.svelte`: Top toolbar with view switcher, 1-click Sync to Main, Quick Actions trigger, GitHub active account badge, search bar, density toggle, and pin control.
+  - `AccountFilterBar.svelte` & `BranchFilterBar.svelte`: Account and status filter bars with single-pass tallies and cross-repository "select all filtered" controls.
+  - `WorktreeList.svelte`, `WorktreeCard.svelte` & `WorktreeItemRow.svelte`: Hierarchical Compact rows and Detailed cards sharing `EditorSplitButton`, `CopyPathButton`, `DirtyDiffPopover`, and inline unmounted branch drawers.
+  - `BranchList.svelte`, `BranchItemRow.svelte`, `BranchCard.svelte` & `BranchStatusBadges.svelte`: Multi-density Branch Cleaner views.
+  - Modals: `NewWorktreeModal`, `BranchSwitcherModal`, `RemoveWorktreeModal`, `BatchDeleteModal`, `BranchBatchDeleteModal`, `ReleaseBranchModal`, `QuickActionsModal`, `WatchFoldersModal`, and `GhAccountModal`.
 - `src/lib/actions/`:
-  - `closeOnEscape.ts`: Shared Svelte action wiring `Escape` to a modal/popover's close handler (`{ enabled, onClose }`), invoking `preventDefault()` and `stopPropagation()` so dismissing dialogs never bubbles to the top-level window handler.
+  - `closeOnEscape.ts` & `autofocus.ts`: Escape containment (`preventDefault` + `stopPropagation`), initial focus, focus trap, and focus restoration.
 - `src/lib/utils/`:
-  - `protectionReason.ts`: Single source for the wording of *why* a branch or worktree is protected or destructive to delete, so a row's tooltip and a dialog's warning can't drift apart. It describes the server-side guards (ADR 0003, ADR 0006); it never enforces them.
+  - `ipc.ts`, `errors.ts`, `paths.ts`, and `protectionReason.ts`.
 - `src/lib/stores/`:
-  - `worktrees.ts`: Discovered worktrees, scan state, and `filteredRepos` — the filtered set both `WorktreeList` and the "select all filtered" control read, so neither can compute a different "all".
-  - `ghAuth.ts`: Active GitHub account and switcher logic.
-  - `appConfig.ts`: Application preferences, default editor, default terminal, and watch paths.
-  - `editors.ts`: Installed editor (`installedEditors`) and terminal (`installedTerminals`) detection.
-  - `branchCleaner.ts`: Scanned branch list, scan state, the selected branch status filter, and the matching `filteredBranches` derived set.
-  - `branchSelection.ts`: Batch-selection map for the Branch Cleaner, keyed by `repoPath::branchName` since branch names — unlike worktree paths — aren't globally unique across repos.
-  - `forceDeleteIntent.ts`: Whether the user has opted into forcing, kept separately for worktrees and branches, so closing and reopening a dialog over the same selection doesn't discard the choice.
+  - `worktrees.ts`, `branchCleaner.ts`, `batchSelection.ts`, `branchSelection.ts`, `quickActions.ts`, `ghAuth.ts`, `appConfig.ts`, `editors.ts`, `forceDeleteIntent.ts`, and `notifications.ts`.
 
-### State Update Strategy
-`App.svelte` patches the `scannedRepos` store in place for single-worktree mutations (create, delete, branch switch) using the fresh `worktreeInfo` the backend returns for create/checkout, or the known path for delete — mirroring the pattern the batch-delete flow already used. A full rescan (`scan_worktrees`) is reserved for the manual Refresh action and as a defensive fallback if a mutation response doesn't carry `worktreeInfo`. See ADR 0005 for the reasoning.
+### State Update & Rendering Strategy
+- **Delta Patching**: Single-item mutations (`create`, `delete`, `checkout`, `stash`, `discard`, `release`) patch `scannedRepos` and reconcile `localBranches` in memory without full rescans (ADR 0005).
+- **`requestAnimationFrame` Scan Batching**: Streaming `repo-scanned` events are buffered per animation frame in `App.svelte` so multi-repository scans update reactive stores once per frame rather than per repository event (ADR 0008).
+- **Zero-Cost View Switching**: Switching to **Branches** populates immediately (`0 ms`) from `repo.localBranches` already maintained in `scannedRepos`, reserving `scan_branches_for_cleanup` for manual refresh.
 
 ---
 
 ## 4. Security & Safety Principles
 
-1. **Subprocess Isolation**: Background subprocesses are spawned without shell wrapper invocation (`CREATE_NO_WINDOW`) to protect against injection and prevent visual terminal glitches.
-2. **Destructive Guardrails**: Any action executing `git worktree remove` or branch deletion MUST execute a pre-flight dirty check first.
-3. **Configuration Resilience**: Backward-compatible schema deserialization prevents configuration loss during software updates.
-4. **Path Privacy**: Local paths are kept internal and never exposed to unauthenticated endpoints or persistent tracking.
+1. **Subprocess Isolation**: Background subprocesses run without shell wrappers (`CREATE_NO_WINDOW`) and detached `stdin` (`Stdio::null()`).
+2. **Fail-Closed Destructive Guardrails**: Worktree and branch removals re-verify dirty, default, and checked-out invariants server-side immediately before execution; corrupt ref lookups abort batch branch deletions rather than failing open.
+3. **Configuration Resilience**: Backward-compatible schema deserialization prevents configuration loss across updates.
+4. **Zero Credential & Path Exposure**: Local `hosts.yml` parsing ignores all token fields, and documentation/telemetry never leak local machine paths.
